@@ -1,13 +1,14 @@
 //! All FFI and unsafe boundaries live here; COM stays on the message-loop thread.
 use crate::model::{
-    centered_rect, drag_position, grid, neighbor, popup_rect, reconcile, GridLayout, Rect,
+    centered_rect, drag_position, floating_rect, grid, neighbor, popup_rect, reconcile, Direction,
+    GridLayout, Rect,
 };
 use crate::shortcuts::{
     help_columns, help_rows, Action, ActionSource, Language, BINDINGS, MENU_ACTIONS,
 };
 use crate::theme::{Palette, Theme, WORDMARK};
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
@@ -581,12 +582,23 @@ struct ResizeSession {
     before: Rect,
     initial: GridLayout,
     preview: Vec<Rect>,
+    promotion: Option<Direction>,
 }
 
 impl ResizeSession {
-    fn layout_at(&self, after: Rect) -> GridLayout {
+    fn layout_at(&mut self, after: Rect) -> GridLayout {
         let mut layout = self.initial.clone();
         if let Some(index) = self.order.iter().position(|&id| id == self.id) {
+            if self.promotion.is_none() {
+                self.promotion =
+                    self.initial
+                        .promotion_direction(self.area, index, self.before, after, GAP);
+            }
+            if let Some(side) = self.promotion {
+                if layout.promote(self.area, index, side, after, GAP) {
+                    return layout;
+                }
+            }
             layout.resize(self.area, index, self.before, after, GAP);
         }
         layout
@@ -615,7 +627,7 @@ impl ResizeSession {
 
 struct State {
     groups: BTreeMap<(Guid, isize), Group>,
-    floating: HashSet<(isize, u32)>,
+    floating: BTreeMap<WindowId, bool>,
     pending: Option<Snapshot>,
     applied: Option<Snapshot>,
     paused: bool,
@@ -628,7 +640,7 @@ impl State {
     fn new() -> Self {
         Self {
             groups: BTreeMap::new(),
-            floating: HashSet::new(),
+            floating: BTreeMap::new(),
             pending: None,
             applied: None,
             paused: false,
@@ -639,7 +651,7 @@ impl State {
     }
 
     fn is_floating(&self, id: WindowId) -> bool {
-        self.floating.contains(&(id.hwnd, id.pid))
+        self.floating.contains_key(&id)
     }
 
     fn can_begin_resize(&self, current: &Snapshot) -> bool {
@@ -682,6 +694,7 @@ impl State {
             before,
             initial: group.layout.clone(),
             preview: cells,
+            promotion: None,
             snapshot: current,
         });
     }
@@ -694,7 +707,9 @@ impl State {
         let candidate = self.resize.take();
         self.dirty = true;
         self.pending = None;
-        let Some(candidate) = candidate else { return };
+        let Some(mut candidate) = candidate else {
+            return;
+        };
         if self.paused || !candidate.id.live() || self.is_floating(candidate.id) {
             return;
         }
@@ -795,8 +810,7 @@ impl State {
         if !self.dirty && self.applied.as_ref() == Some(&current) {
             return;
         }
-        self.floating
-            .retain(|&(hwnd, pid)| WindowId { hwnd, pid }.live());
+        self.floating.retain(|id, _| id.live());
         // Preserve other desktops' order without accumulating dead handles.
         self.groups.retain(|_, group| group.retain(|id| id.live()));
         let mut groups: BTreeMap<isize, (Rect, Vec<WindowId>)> = BTreeMap::new();
@@ -902,9 +916,26 @@ impl State {
             return;
         };
         if matches!(action, Action::ToggleFloating | Action::Tile) {
-            let key = (window.id.hwnd, window.id.pid);
-            if !self.floating.remove(&key) && matches!(action, Action::ToggleFloating) {
-                self.floating.insert(key);
+            if let Some(&original_topmost) = self.floating.get(&window.id) {
+                if set_topmost(window.id, original_topmost) {
+                    self.floating.remove(&window.id);
+                } else {
+                    eprintln!("Organazio: could not restore the window's original layer");
+                }
+            } else if matches!(action, Action::ToggleFloating) {
+                let Some(before) = visible_bounds(window.id) else {
+                    return;
+                };
+                let Some(target) = floating_rect(window.area, before) else {
+                    return;
+                };
+                // SAFETY: читается стиль проверенного текущего окна.
+                let original_topmost = unsafe { window_style(foreground, -20) } & 8 != 0;
+                if position_with_layer(window.id, target, Some(true)) {
+                    self.floating.insert(window.id, original_topmost);
+                } else {
+                    eprintln!("Organazio: could not move the window to the floating layer");
+                }
             }
             self.dirty = true;
             return;
@@ -941,6 +972,36 @@ impl State {
     }
 }
 
+impl Drop for State {
+    fn drop(&mut self) {
+        for (&id, &original_topmost) in &self.floating {
+            if id.live() && !set_topmost(id, original_topmost) {
+                eprintln!("Organazio: could not restore a floating window's original layer");
+            }
+        }
+    }
+}
+
+fn set_topmost(id: WindowId, topmost: bool) -> bool {
+    // SAFETY: HWND/PID проверяется перед изменением только Z-порядка.
+    id.live()
+        && unsafe {
+            SetWindowPos(
+                id.handle(),
+                if topmost {
+                    -1isize as Hwnd
+                } else {
+                    -2isize as Hwnd
+                },
+                0,
+                0,
+                0,
+                0,
+                0x0001 | 0x0002 | 0x0010 | 0x0200 | 0x4000,
+            ) != 0
+        }
+}
+
 fn visible_bounds(id: WindowId) -> Option<Rect> {
     if !id.live() {
         return None;
@@ -959,6 +1020,10 @@ fn visible_bounds(id: WindowId) -> Option<Rect> {
 }
 
 fn position(id: WindowId, cell: Rect) -> bool {
+    position_with_layer(id, cell, None)
+}
+
+fn position_with_layer(id: WindowId, cell: Rect, topmost: Option<bool>) -> bool {
     if !id.live() {
         return false;
     }
@@ -974,7 +1039,7 @@ fn position(id: WindowId, cell: Rect) -> bool {
         if GetWindowRect(id.handle(), &mut outer) == 0 {
             return false;
         }
-        if visible == cell {
+        if visible == cell && topmost.is_none() {
             return true;
         }
         // DWM bounds exclude the invisible border; SetWindowPos includes it.
@@ -986,12 +1051,16 @@ fn position(id: WindowId, cell: Rect) -> bool {
         };
         SetWindowPos(
             id.handle(),
-            null_mut(),
+            match topmost {
+                Some(true) => -1isize as Hwnd,
+                Some(false) => -2isize as Hwnd,
+                None => null_mut(),
+            },
             target.left,
             target.top,
             target.width(),
             target.height(),
-            0x0004 | 0x0010 | 0x0200 | 0x4000, // NOZORDER, NOACTIVATE, NOOWNERZORDER, ASYNC
+            0x0010 | 0x0200 | 0x4000 | if topmost.is_none() { 0x0004 } else { 0 },
         ) != 0
     }
 }
@@ -2292,7 +2361,7 @@ pub fn run() -> Result<(), String> {
                     0x000a => state.begin_interaction(msg.lparam, &desktops),
                     0x000b => state.finish_interaction(msg.lparam, &desktops),
                     0x8001 => {
-                        state.floating.retain(|&(hwnd, _)| hwnd != msg.lparam);
+                        state.floating.retain(|id, _| id.hwnd != msg.lparam);
                         state
                             .groups
                             .retain(|_, group| group.retain(|id| id.hwnd != msg.lparam));
@@ -2396,6 +2465,7 @@ mod tests {
             order: (1..=4).map(|hwnd| WindowId { hwnd, pid: 7 }).collect(),
             before,
             preview: initial.cells(area, GAP),
+            promotion: None,
             initial: initial.clone(),
         };
         let after = Rect {
@@ -2430,6 +2500,54 @@ mod tests {
         assert_ne!(DISMISS_ID, BACK_ID);
         assert!(DISMISS_ID - MENU_ID >= MENU_ACTIONS.len());
         assert!(BACK_ID - MENU_ID >= MENU_ACTIONS.len());
+    }
+
+    #[test]
+    fn resize_promotion_latches_for_one_gesture_without_changing_slot_order() {
+        let area = Rect {
+            left: 0,
+            top: 0,
+            right: 1200,
+            bottom: 800,
+        };
+        let initial = GridLayout::new(3);
+        let before = initial.cells(area, GAP)[1];
+        let order: Vec<_> = (1..=3).map(|hwnd| WindowId { hwnd, pid: 7 }).collect();
+        let mut session = ResizeSession {
+            id: order[1],
+            snapshot: Snapshot {
+                desktop: Guid::default(),
+                windows: Vec::new(),
+            },
+            monitor: 10,
+            area,
+            before,
+            order: order.clone(),
+            preview: initial.cells(area, GAP),
+            initial: initial.clone(),
+            promotion: None,
+        };
+        let below = Rect {
+            bottom: 590,
+            ..before
+        };
+        session.layout_at(below);
+        assert_eq!(session.promotion, None);
+        let after = Rect {
+            bottom: 700,
+            ..before
+        };
+        let promoted = session.layout_at(after);
+        assert_eq!(session.promotion, Some(Direction::Right));
+        assert_eq!(promoted, session.layout_at(after));
+        let reversed = session.layout_at(below).cells(area, GAP);
+        assert_eq!((reversed[1].top, reversed[1].bottom), (6, 794));
+        assert_eq!(session.order, order);
+        assert_eq!(session.initial, initial);
+        assert!(session
+            .neighbor_updates(&reversed)
+            .iter()
+            .all(|(id, _)| *id != session.id));
     }
 
     #[test]
@@ -2496,6 +2614,7 @@ mod tests {
             before: area,
             initial: GridLayout::new(1),
             preview: vec![area],
+            promotion: None,
             snapshot: current.clone(),
         };
         let mut group = Group::default();
@@ -2518,6 +2637,27 @@ mod tests {
         assert!(!candidate.matches(&other, &group));
         group.order.clear();
         assert!(!candidate.matches(&current, &group));
+    }
+
+    #[test]
+    fn group_keeps_promoted_geometry_on_swap_and_resets_it_on_membership_change() {
+        let ids: Vec<_> = (1..=3).map(|hwnd| WindowId { hwnd, pid: 7 }).collect();
+        let mut group = Group::default();
+        group.reconcile(&ids);
+        let area = Rect {
+            left: 0,
+            top: 0,
+            right: 1200,
+            bottom: 800,
+        };
+        let before = group.layout.cells(area, GAP)[1];
+        assert!(group.layout.promote(area, 1, Direction::Right, before, GAP));
+        let promoted = group.layout.clone();
+        group.order.swap(0, 1);
+        group.reconcile(&ids);
+        assert_eq!(group.layout, promoted);
+        group.reconcile(&ids[..2]);
+        assert_eq!(group.layout, GridLayout::new(2));
     }
 
     #[test]
@@ -2649,6 +2789,33 @@ mod tests {
                 SetWindowPos(panel.hwnd, null_mut(), 0, 0, 720, 600, 0x0014),
                 0
             );
+            let id = WindowId {
+                hwnd: panel.hwnd as isize,
+                pid: GetCurrentProcessId(),
+            };
+            let foreground = GetForegroundWindow();
+            let mut original_bounds = Rect::default();
+            GetWindowRect(panel.hwnd, &mut original_bounds);
+            for original_topmost in [false, true] {
+                assert!(set_topmost(id, original_topmost));
+                let mut state = State::new();
+                state.floating.insert(id, original_topmost);
+                assert!(set_topmost(id, true));
+                assert_ne!(window_style(panel.hwnd, -20) & 8, 0);
+                drop(state);
+                assert_eq!(window_style(panel.hwnd, -20) & 8 != 0, original_topmost);
+                let mut bounds = Rect::default();
+                GetWindowRect(panel.hwnd, &mut bounds);
+                assert_eq!(bounds, original_bounds);
+                assert_eq!(IsWindowVisible(panel.hwnd), 0);
+                assert_eq!(GetForegroundWindow(), foreground);
+            }
+            let wrong_pid = WindowId {
+                pid: id.pid + 1,
+                ..id
+            };
+            assert!(!set_topmost(wrong_pid, false));
+            assert!(set_topmost(id, false));
             panel.populate(Language::English, 96).unwrap();
             for child in panel.children.into_iter().chain(panel.buttons) {
                 assert_eq!(

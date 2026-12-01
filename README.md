@@ -5,7 +5,7 @@
 <h1 align="center">Organazio</h1>
 <p align="center">A small native Windows tiling manager. Real Windows desktops. No webview.</p>
 
-**Version 1.3.1.** Written in Rust using Win32, DWM, and the documented `IVirtualDesktopManager` API. One process, no GUI framework, no third-party Rust dependencies, no custom compositor, and no replacement desktop system. Virtual-desktop compatibility still has the limitations described below; a version number is not a stability guarantee.
+**Локальная версия 1.3.2; последний опубликованный релиз — 1.3.1.** Программа написана на Rust с Win32, DWM и документированным `IVirtualDesktopManager`. Один процесс, без GUI-фреймворка, сторонних Rust-зависимостей, собственного композитора или замены рабочих столов. Номер версии не гарантирует стабильность; ограничения совместимости приведены ниже.
 
 Organazio arranges eligible windows into an initially even grid on each monitor of the current native Windows virtual desktop. Version 1.3 adds manual resize proportions. It provides GlazeWM-style directional controls without hiding windows to imitate workspaces.
 
@@ -84,6 +84,20 @@ There is no persisted layout, configurable application exclusion list, keyboard 
 Proportions belong to slots in each native desktop/monitor group and remain in memory. Focus and swap use the same adapted geometry; swapping windows keeps slot proportions. A change in eligible group membership resets that group to an even grid. Floating, minimized, maximized, paused, ambiguous-desktop, cross-monitor, and interrupted gestures do not train the layout. Work-area changes during a gesture discard that gesture. A 64-physical-pixel cell floor where space permits prevents collapsing a neighboring cell; this is not application-specific minimum-size discovery. Applications that reject a requested size remain a compatibility limitation.
 
 Версия 1.3.1 не добавляет потоков, хуков или второго таймера. Существующий таймер временно ускоряется с 250 до 33 мс на время подтверждённого жеста; WinEvents ограничивают его начало и конец. Определение минимальных размеров каждого приложения и сохранение раскладок между запусками не входят в эту версию.
+
+#### Преобразования рядов и колонок (1.3.2)
+
+Если при расширении окно пересекает середину соседнего ряда, ему выделяется полная левая или правая колонка — со стороны его исходной ячейки. Аналогично пересечение середины соседней колонки выделяет верхнюю или нижнюю строку. Небольшой resize сохраняет прежнюю структуру. При изменении угла выбирается большее относительное пересечение; выбранная сторона фиксируется до конца жеста, поэтому движение обратно через порог не вызывает скачков между схемами.
+
+Например, при расширении верхнего правого браузера вниз он занимает правую колонку во всю высоту, редактор остаётся слева сверху, а прежнее широкое нижнее окно — слева снизу. Остальные слоты сохраняют относительный порядок: рядом с полной колонкой они располагаются вертикально, рядом с полной строкой — горизонтально. Это одно разбиение на выделенную полосу и оставшуюся сетку, а не произвольное дерево вложенных областей. Следующий большой жест может выбрать другую полосу. Последующие небольшие жесты меняют её ширину/высоту либо пропорции оставшихся ячеек.
+
+Предпросмотр меняет только соседей; активное окно заполняет выделенную полосу после отпускания мыши. Перестройка пока эвристическая, не определяет ограничения конкретных приложений и сбрасывается при изменении состава группы, как обычные пропорции. Focus и swap используют ту же геометрию, а swap сохраняет пропорции слотов.
+
+#### Плавающий передний слой (1.3.2)
+
+Alt+Shift+Space выводит окно из сетки на штатный Windows-слой topmost, поверх обычных окон. При переходе окно центрируется на текущем мониторе; каждое измерение ограничивается 70% рабочей области, без увеличения уже маленького окна. Затем его можно свободно двигать и менять размер. Повторное Alt+Shift+Space или Alt+T возвращает его в сетку и восстанавливает исходный topmost-признак.
+
+При обычном завершении Organazio запрашивает восстановление исходного слоя всех живых учтённых плавающих окон, не меняя их размеров. При отказе Windows восстановление не гарантировано; ошибка выводится в диагностику. Принудительное завершение процесса или сбой не выполняют обычную очистку. Исходно topmost-приложения остаются такими. Другие topmost-окна и системные интерфейсы могут находиться выше; безопасный рабочий стол Windows не затрагивается.
 
 ## Startup
 
@@ -262,6 +276,12 @@ Version 1.2.3 passed formatting, warning-free Clippy, release compilation, 21 re
 Version 1.3.0 passed formatting, warning-free Clippy, release compilation, 30 regular tests, and the native hidden-panel test. New checks cover left/right and top/bottom transfers, all four internal corners, negative monitor coordinates, incomplete rows, translation/cancellation, protective clamping in both directions, proportional scaling, repeated resizes with bounds/non-overlap invariants, membership resets, swap preservation, and rejection of changed desktop/monitor/work-area/PID/order context. These tests do not execute real system move/size gestures, resize live user applications, or prove application-specific minimum-size compatibility. Native panel regression checks still pass. The build was installed and started successfully, and publication was explicitly approved by the owner; comprehensive live gesture testing is not recorded here.
 
 Локальная версия 1.3.1 прошла форматирование, Clippy со строгим запретом предупреждений, 33 обычных теста, отдельный тест скрытой нативной панели и release-сборку. Регрессии проверяют начало жеста при отложенных событиях расположения, отказ при изменённом контексте, абсолютный и обратимый предпросмотр, исключение активного окна и повторных одинаковых целей из перемещений, отдельный ID крестика, видимость и локализованную подпись контролов, доставку всех пяти команд панели. Живые окна пользователя не перемещались; программу не заменяли и не публиковали. Реальные жесты, субъективная плавность, минимальные размеры приложений и нагрузка во время resize требуют ручной проверки.
+
+После запуска владелец одобрил 1.3.1, разрешил публикацию, и релиз `v1.3.1` опубликован с EXE, ZIP и SHA256SUMS.txt. Это не является одобрением следующей версии.
+
+Локальная 1.3.2 прошла форматирование, Clippy с `-D warnings`, 41 обычный тест, отдельный нативный тест и release-сборку. Новые проверки воспроизводят геометрию случая со скрина, зеркальные направления расширения, строгий порог середины соседа, выбор при угловом resize, фиксацию преобразования в одном жесте, повторные изменения выделенной полосы и оставшихся ячеек, сохранение геометрии при swap и сброс при изменении состава. Проверки границ и отсутствия пересечений выполняются для разных количеств/индексов окон и больших дельт. Геометрия плавающего окна проверяется на отрицательных координатах, ограничении 70%, центрировании и отсутствии увеличения маленьких окон. Нативный тест меняет topmost только у собственного скрытого HWND и проверяет восстановление обоих исходных состояний при очистке менеджера, отказ при неверном PID, неизменность позиции, видимости и foreground.
+
+Для 1.3.2 использован отдельный каталог сборки `target/preview-1.3.2`, чтобы не перезаписывать EXE работающей 1.3.1. Автозагрузка не менялась. Версия 1.3.2 не запускалась на пользовательских окнах и не публиковалась; реальные переходы tiled/floating, эвристика на разных приложениях, ограничения минимальных размеров и плавность требуют ручной проверки.
 
 Before calling a release stable, test two desktops and two monitors, rapid switching, moving windows between desktops, minimize/restore, floating and pinned windows, DPI changes, monitor reconnection, Explorer restart, pause, and exit. Save work before testing.
 

@@ -44,6 +44,59 @@ pub fn grid(area: Rect, count: usize, gap: i32) -> Vec<Rect> {
 pub struct GridLayout {
     rows: Vec<u32>,
     columns: Vec<Vec<u32>>,
+    strip: Option<Box<StripLayout>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StripLayout {
+    index: usize,
+    side: Direction,
+    weights: Vec<u32>,
+    remainder: GridLayout,
+}
+
+impl StripLayout {
+    fn vertical(&self) -> bool {
+        matches!(self.side, Direction::Left | Direction::Right)
+    }
+
+    fn areas(&self, area: Rect) -> Option<(Rect, Rect)> {
+        let length = if self.vertical() {
+            area.width()
+        } else {
+            area.height()
+        };
+        let bounds = partitions(length, &self.weights);
+        let seam = *bounds.get(1)?;
+        let (first, second) = if self.vertical() {
+            (
+                Rect {
+                    right: area.left + seam,
+                    ..area
+                },
+                Rect {
+                    left: area.left + seam,
+                    ..area
+                },
+            )
+        } else {
+            (
+                Rect {
+                    bottom: area.top + seam,
+                    ..area
+                },
+                Rect {
+                    top: area.top + seam,
+                    ..area
+                },
+            )
+        };
+        Some(if matches!(self.side, Direction::Left | Direction::Up) {
+            (first, second)
+        } else {
+            (second, first)
+        })
+    }
 }
 
 fn partitions(length: i32, weights: &[u32]) -> Vec<i32> {
@@ -75,7 +128,158 @@ impl GridLayout {
             columns: (0..rows)
                 .map(|row| vec![1; cols.min(count - row * cols)])
                 .collect(),
+            strip: None,
         }
+    }
+
+    fn count(&self) -> usize {
+        self.columns.iter().map(Vec::len).sum()
+    }
+
+    /// Выделить слоту полную полосу, сохраняя порядок остальных слотов.
+    pub fn promote(
+        &mut self,
+        area: Rect,
+        index: usize,
+        side: Direction,
+        after: Rect,
+        gap: i32,
+    ) -> bool {
+        let count = self.count();
+        if count < 2 || index >= count || after.width() <= 0 || after.height() <= 0 {
+            return false;
+        }
+        let vertical = matches!(side, Direction::Left | Direction::Right);
+        let length = if vertical {
+            area.width()
+        } else {
+            area.height()
+        };
+        let gap = gap.max(0);
+        let minimum = (64i64 + 2 * i64::from(gap)).min(i64::from(length / 2));
+        if minimum <= 2 * i64::from(gap) {
+            return false;
+        }
+        let size = i64::from(if vertical {
+            after.width()
+        } else {
+            after.height()
+        });
+        let primary =
+            (size + 2 * i64::from(gap)).clamp(minimum, i64::from(length) - minimum) as u32;
+        let rest = length as u32 - primary;
+        let remainder = if vertical {
+            Self {
+                rows: vec![1; count - 1],
+                columns: vec![vec![1]; count - 1],
+                strip: None,
+            }
+        } else {
+            Self {
+                rows: vec![1],
+                columns: vec![vec![1; count - 1]],
+                strip: None,
+            }
+        };
+        let mut next = self.clone();
+        next.strip = Some(Box::new(StripLayout {
+            index,
+            side,
+            remainder,
+            weights: if matches!(side, Direction::Left | Direction::Up) {
+                vec![primary, rest]
+            } else {
+                vec![rest, primary]
+            },
+        }));
+        if next.cells(area, gap).len() != count {
+            return false;
+        }
+        *self = next;
+        true
+    }
+
+    /// Обычное движение и небольшой resize не меняют топологию.
+    pub fn promotion_direction(
+        &self,
+        area: Rect,
+        index: usize,
+        before: Rect,
+        after: Rect,
+        gap: i32,
+    ) -> Option<Direction> {
+        if before.width() <= 0 || before.height() <= 0 || after.width() <= 0 || after.height() <= 0
+        {
+            return None;
+        }
+        let cells = self.cells(area, gap);
+        cells.get(index)?;
+        let mut best: Option<(i64, Direction)> = None;
+        let mut consider = |excess: i64, size: i64, side| {
+            if excess > 0 && size > 0 {
+                let score = excess * 1_000_000 / size;
+                if best.is_none_or(|(old, _)| score > old) {
+                    best = Some((score, side));
+                }
+            }
+        };
+        for (other, cell) in cells.iter().enumerate() {
+            if other == index {
+                continue;
+            }
+            let (cx, cy) = cell.center();
+            if i64::from(after.height()) > i64::from(before.height()) + 1
+                && i64::from(before.width()) < i64::from(area.width()) - 2 * i64::from(gap.max(0))
+                && cell.left < before.right
+                && cell.right > before.left
+            {
+                let side = if before.center().0 <= area.center().0 {
+                    Direction::Left
+                } else {
+                    Direction::Right
+                };
+                if cell.top >= before.bottom && after.bottom > before.bottom {
+                    consider(
+                        2 * i64::from(after.bottom) - cy,
+                        2 * i64::from(cell.height()),
+                        side,
+                    );
+                }
+                if cell.bottom <= before.top && after.top < before.top {
+                    consider(
+                        cy - 2 * i64::from(after.top),
+                        2 * i64::from(cell.height()),
+                        side,
+                    );
+                }
+            }
+            if i64::from(after.width()) > i64::from(before.width()) + 1
+                && i64::from(before.height()) < i64::from(area.height()) - 2 * i64::from(gap.max(0))
+                && cell.top < before.bottom
+                && cell.bottom > before.top
+            {
+                let side = if before.center().1 <= area.center().1 {
+                    Direction::Up
+                } else {
+                    Direction::Down
+                };
+                if cell.left >= before.right && after.right > before.right {
+                    consider(
+                        2 * i64::from(after.right) - cx,
+                        2 * i64::from(cell.width()),
+                        side,
+                    );
+                }
+                if cell.right <= before.left && after.left < before.left {
+                    consider(
+                        cx - 2 * i64::from(after.left),
+                        2 * i64::from(cell.width()),
+                        side,
+                    );
+                }
+            }
+        }
+        best.map(|(_, side)| side)
     }
 
     fn gap(&self, area: Rect, requested: i32) -> Option<i32> {
@@ -96,6 +300,20 @@ impl GridLayout {
     }
 
     pub fn cells(&self, area: Rect, gap: i32) -> Vec<Rect> {
+        if let Some(strip) = &self.strip {
+            let Some((primary, remaining)) = strip.areas(area) else {
+                return Vec::new();
+            };
+            let mut cells = strip.remainder.cells(remaining, gap);
+            let Some(&primary) = grid(primary, 1, gap).first() else {
+                return Vec::new();
+            };
+            if cells.len() + 1 != self.count() || strip.index > cells.len() {
+                return Vec::new();
+            }
+            cells.insert(strip.index, primary);
+            return cells;
+        }
         let Some(gap) = self.gap(area, gap) else {
             return Vec::new();
         };
@@ -129,6 +347,49 @@ impl GridLayout {
         if before.width() <= 0 || before.height() <= 0 || after.width() <= 0 || after.height() <= 0
         {
             return false;
+        }
+        if let Some(strip) = &mut self.strip {
+            let Some((_, remaining)) = strip.areas(area) else {
+                return false;
+            };
+            if index != strip.index {
+                let local = if index > strip.index {
+                    index - 1
+                } else {
+                    index
+                };
+                return strip.remainder.resize(remaining, local, before, after, gap);
+            }
+            let (length, delta) = match strip.side {
+                Direction::Left
+                    if (i64::from(after.width()) - i64::from(before.width())).abs() > 1 =>
+                {
+                    (
+                        area.width(),
+                        i64::from(after.right) - i64::from(before.right),
+                    )
+                }
+                Direction::Right
+                    if (i64::from(after.width()) - i64::from(before.width())).abs() > 1 =>
+                {
+                    (area.width(), i64::from(after.left) - i64::from(before.left))
+                }
+                Direction::Up
+                    if (i64::from(after.height()) - i64::from(before.height())).abs() > 1 =>
+                {
+                    (
+                        area.height(),
+                        i64::from(after.bottom) - i64::from(before.bottom),
+                    )
+                }
+                Direction::Down
+                    if (i64::from(after.height()) - i64::from(before.height())).abs() > 1 =>
+                {
+                    (area.height(), i64::from(after.top) - i64::from(before.top))
+                }
+                _ => return false,
+            };
+            return move_seam(&mut strip.weights, length, 1, delta, gap);
         }
         let Some(gap) = self.gap(area, gap) else {
             return false;
@@ -222,6 +483,19 @@ pub fn reconcile<T: Copy + Eq>(order: &mut Vec<T>, observed: &[T]) {
     }
 }
 
+/// Плавающее окно не увеличивается, помещается в рабочую область и центрируется.
+pub fn floating_rect(work: Rect, current: Rect) -> Option<Rect> {
+    if current.width() <= 0 || current.height() <= 0 {
+        return None;
+    }
+    let width = (i64::from(work.width()) * 7 / 10).max(1) as i32;
+    let height = (i64::from(work.height()) * 7 / 10).max(1) as i32;
+    centered_rect(
+        work,
+        (current.width().min(width), current.height().min(height)),
+    )
+}
+
 /// Fit a window at a requested position without leaving the work area.
 pub fn rect_at(work: Rect, position: (i32, i32), size: (i32, i32)) -> Option<Rect> {
     if work.width() <= 0 || work.height() <= 0 || size.0 <= 0 || size.1 <= 0 {
@@ -278,6 +552,345 @@ pub fn drag_position(origin: (i32, i32), pressed: (i32, i32), cursor: (i32, i32)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_resize_keeps_lower_window_bottom_left_and_browser_full_height_right() {
+        let area = Rect {
+            left: 0,
+            top: 0,
+            right: 1200,
+            bottom: 800,
+        };
+        let mut layout = GridLayout::new(3);
+        let before = layout.cells(area, 6);
+        let after = Rect {
+            bottom: 700,
+            ..before[1]
+        };
+        let side = layout
+            .promotion_direction(area, 1, before[1], after, 6)
+            .unwrap();
+        assert_eq!(side, Direction::Right);
+        assert!(layout.promote(area, 1, side, after, 6));
+        let cells = layout.cells(area, 6);
+        assert_eq!(cells[0], before[0]);
+        assert_eq!(
+            cells[1],
+            Rect {
+                top: 6,
+                bottom: 794,
+                ..before[1]
+            }
+        );
+        assert_eq!(
+            cells[2],
+            Rect {
+                right: 594,
+                ..before[2]
+            }
+        );
+        assert_eq!(neighbor(&cells, 2, Direction::Up), Some(0));
+        assert_eq!(neighbor(&cells, 2, Direction::Right), Some(1));
+    }
+
+    #[test]
+    fn promotion_supports_mirrored_edges_and_has_a_strict_half_neighbor_threshold() {
+        let area = Rect {
+            left: 0,
+            top: 0,
+            right: 1200,
+            bottom: 800,
+        };
+        let layout = GridLayout::new(4);
+        let cells = layout.cells(area, 6);
+        for (index, after, expected) in [
+            (
+                0,
+                Rect {
+                    bottom: 700,
+                    ..cells[0]
+                },
+                Direction::Left,
+            ),
+            (
+                1,
+                Rect {
+                    bottom: 700,
+                    ..cells[1]
+                },
+                Direction::Right,
+            ),
+            (
+                2,
+                Rect {
+                    top: 100,
+                    ..cells[2]
+                },
+                Direction::Left,
+            ),
+            (
+                3,
+                Rect {
+                    top: 100,
+                    ..cells[3]
+                },
+                Direction::Right,
+            ),
+            (
+                0,
+                Rect {
+                    right: 1000,
+                    ..cells[0]
+                },
+                Direction::Up,
+            ),
+            (
+                1,
+                Rect {
+                    left: 100,
+                    ..cells[1]
+                },
+                Direction::Up,
+            ),
+            (
+                2,
+                Rect {
+                    right: 1000,
+                    ..cells[2]
+                },
+                Direction::Down,
+            ),
+            (
+                3,
+                Rect {
+                    left: 100,
+                    ..cells[3]
+                },
+                Direction::Down,
+            ),
+        ] {
+            assert_eq!(
+                layout.promotion_direction(area, index, cells[index], after, 6),
+                Some(expected)
+            );
+        }
+        assert_eq!(
+            layout.promotion_direction(
+                area,
+                0,
+                cells[0],
+                Rect {
+                    bottom: 600,
+                    ..cells[0]
+                },
+                6
+            ),
+            None
+        );
+        assert_eq!(
+            layout.promotion_direction(
+                area,
+                0,
+                cells[0],
+                Rect {
+                    bottom: 601,
+                    ..cells[0]
+                },
+                6
+            ),
+            Some(Direction::Left)
+        );
+        let moved = Rect {
+            left: 506,
+            right: 1094,
+            top: 506,
+            bottom: 894,
+        };
+        assert_eq!(
+            layout.promotion_direction(area, 0, cells[0], moved, 6),
+            None
+        );
+        assert_eq!(
+            layout.promotion_direction(
+                area,
+                0,
+                cells[0],
+                Rect {
+                    left: -500,
+                    ..cells[0]
+                },
+                6
+            ),
+            None
+        );
+        assert_eq!(
+            layout.promotion_direction(area, 99, cells[0], moved, 6),
+            None
+        );
+    }
+
+    #[test]
+    fn promoted_layout_supports_subsequent_primary_and_remainder_resizes() {
+        let area = Rect {
+            left: 0,
+            top: 0,
+            right: 1200,
+            bottom: 800,
+        };
+        let mut layout = GridLayout::new(3);
+        let before = layout.cells(area, 6)[1];
+        assert!(layout.promote(area, 1, Direction::Right, before, 6));
+        let cells = layout.cells(area, 6);
+        let wider = Rect {
+            left: cells[1].left - 100,
+            ..cells[1]
+        };
+        assert!(layout.resize(area, 1, cells[1], wider, 6));
+        let cells = layout.cells(area, 6);
+        assert_eq!(cells[1], wider);
+        assert_eq!(cells[0].right, wider.left - 12);
+        assert_eq!(cells[2].right, cells[0].right);
+        let taller = Rect {
+            bottom: cells[0].bottom + 50,
+            ..cells[0]
+        };
+        assert!(layout.resize(area, 0, cells[0], taller, 6));
+        let next = layout.cells(area, 6);
+        assert_eq!(next[0], taller);
+        assert_eq!(next[2].top, cells[2].top + 50);
+        assert_eq!(next[1], wider);
+        assert!(!layout.resize(area, 99, taller, taller, 6));
+    }
+
+    #[test]
+    fn corner_promotion_chooses_the_larger_relative_intrusion() {
+        let area = Rect {
+            left: 0,
+            top: 0,
+            right: 1200,
+            bottom: 800,
+        };
+        let layout = GridLayout::new(4);
+        let before = layout.cells(area, 6)[0];
+        assert_eq!(
+            layout.promotion_direction(
+                area,
+                0,
+                before,
+                Rect {
+                    right: 1000,
+                    bottom: 700,
+                    ..before
+                },
+                6
+            ),
+            Some(Direction::Left)
+        );
+        assert_eq!(
+            layout.promotion_direction(
+                area,
+                0,
+                before,
+                Rect {
+                    right: 1150,
+                    bottom: 650,
+                    ..before
+                },
+                6
+            ),
+            Some(Direction::Up)
+        );
+    }
+
+    #[test]
+    fn promoted_grids_preserve_slot_count_bounds_and_non_overlap() {
+        let area = Rect {
+            left: -1600,
+            top: -200,
+            right: 0,
+            bottom: 1000,
+        };
+        for count in 2..20 {
+            for index in 0..count {
+                for side in [
+                    Direction::Left,
+                    Direction::Right,
+                    Direction::Up,
+                    Direction::Down,
+                ] {
+                    let mut layout = GridLayout::new(count);
+                    let before = layout.cells(area, 6)[index];
+                    assert!(layout.promote(area, index, side, before, 6));
+                    for delta in [-100_000, -100, 100, 100_000] {
+                        let before = layout.cells(area, 6)[index];
+                        let after = match side {
+                            Direction::Left => Rect {
+                                right: before.right + delta,
+                                ..before
+                            },
+                            Direction::Right => Rect {
+                                left: before.left - delta,
+                                ..before
+                            },
+                            Direction::Up => Rect {
+                                bottom: before.bottom + delta,
+                                ..before
+                            },
+                            Direction::Down => Rect {
+                                top: before.top - delta,
+                                ..before
+                            },
+                        };
+                        layout.resize(area, index, before, after, 6);
+                        let cells = layout.cells(area, 6);
+                        assert_eq!(cells.len(), count);
+                        for (i, cell) in cells.iter().enumerate() {
+                            assert!(cell.width() > 0 && cell.height() > 0);
+                            assert!(cell.left >= area.left && cell.right <= area.right);
+                            assert!(cell.top >= area.top && cell.bottom <= area.bottom);
+                            for other in &cells[i + 1..] {
+                                assert!(
+                                    cell.right <= other.left
+                                        || other.right <= cell.left
+                                        || cell.bottom <= other.top
+                                        || other.bottom <= cell.top
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn floating_geometry_centers_caps_and_never_enlarges() {
+        let work = Rect {
+            left: -1600,
+            top: 40,
+            right: 0,
+            bottom: 1040,
+        };
+        let large = Rect {
+            left: 0,
+            top: 0,
+            right: 2000,
+            bottom: 1200,
+        };
+        let rect = floating_rect(work, large).unwrap();
+        assert_eq!((rect.width(), rect.height()), (1120, 700));
+        assert_eq!(rect.center(), work.center());
+        let small = Rect {
+            right: 320,
+            bottom: 200,
+            ..Rect::default()
+        };
+        let rect = floating_rect(work, small).unwrap();
+        assert_eq!((rect.width(), rect.height()), (320, 200));
+        assert_eq!(rect.center(), work.center());
+        assert_eq!(floating_rect(Rect::default(), small), None);
+        assert_eq!(floating_rect(work, Rect::default()), None);
+    }
 
     const AREA: Rect = Rect {
         left: -1920,
