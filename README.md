@@ -214,6 +214,8 @@ The unreleased 1.2.1 iteration passed formatting, warning-free Clippy, release c
 
 Version 1.2.2 passed formatting, warning-free Clippy, release compilation, 20 regular tests, and the native hidden-panel test. Cursor-centered geometry covers negative monitors, odd dimensions, all-edge clamping, oversized panels, invalid sizes, and extreme cursor coordinates. Hidden native rendering checks the wordmark in light, dark, and system palettes on both pages, shared terminal-font handles, and the same centered placement contract used on return from help. The updated Home rendering was visually inspected, and the owner approved the installed build after interactive use. These checks do not replace comprehensive multi-monitor/DPI testing.
 
+The unreleased 1.2.4 iteration passed formatting, warning-free Clippy, release compilation, 21 regular tests, and the opt-in native hidden-panel test. Added checks cover equal compact columns and narrow gaps, reduced Home dimensions, Exit visibility on both pages, separation from the wordmark, localized accessible Exit text, and unchanged command delivery. Light/dark Home and dark help renders were visually inspected. Tests distinguish the panel's native border from its client area when checking margins. The live manager was not exited through × as part of these hidden tests; interactive keyboard/mouse and multi-monitor/DPI checks remain necessary. No 1.2.4 tag or release is created automatically.
+
 Before calling a release stable, test two desktops and two monitors, rapid switching, moving windows between desktops, minimize/restore, floating and pinned windows, DPI changes, monitor reconnection, Explorer restart, pause, and exit. Save work before testing.
 
 ## Roadmap

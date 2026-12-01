@@ -23,7 +23,9 @@ const WM_APPEARANCE: u32 = 0x8002;
 const WM_PANEL_COMMAND: u32 = 0x8003;
 const WM_PANEL_LAYOUT: u32 = 0x8004;
 const MENU_ID: usize = 100;
+const EXIT_ID: usize = MENU_ID + 2;
 const BACK_ID: usize = MENU_ID + MENU_ACTIONS.len();
+const HOME_SIZE: (i32, i32) = (368, 132);
 const GAP: i32 = 6;
 static THREAD: AtomicU32 = AtomicU32::new(0);
 
@@ -987,6 +989,9 @@ unsafe fn draw_tile(item: &DrawItem, theme: &PanelTheme) {
         }
         let colors = theme.colors.get();
         let active = item.state & (1 | 0x10 | 0x40) != 0;
+        let back = item.control_id as usize == BACK_ID;
+        let exit = item.control_id as usize == EXIT_ID;
+        let corner = back || exit;
         FillRect(
             item.dc,
             &item.rect,
@@ -1004,25 +1009,27 @@ unsafe fn draw_tile(item: &DrawItem, theme: &PanelTheme) {
                 colors.header
             },
         );
-        FrameRect(item.dc, &item.rect, GetStockObject(18));
+        if !corner || active {
+            FrameRect(item.dc, &item.rect, GetStockObject(18));
+        }
         SetTextColor(item.dc, colors.text);
         SetBkMode(item.dc, 1);
         let font = SendMessageW(item.hwnd, 0x0031, 0, 0) as Handle;
         if !font.is_null() {
             SelectObject(item.dc, font);
         }
-        let back = item.control_id as usize == BACK_ID;
         let mut text = [0u16; 64];
-        let length = if back {
-            text[0] = '←' as u16;
+        let length = if corner {
+            text[0] = if exit { '×' } else { '←' } as u16;
             1
         } else {
             GetWindowTextW(item.hwnd, text.as_mut_ptr(), text.len() as i32)
         };
         let dpi = GetDpiForWindow(item.hwnd).max(96) as i32;
         let mut label = item.rect;
-        if !back {
-            label.top += 28 * dpi / 96;
+        if !corner {
+            label.left += 34 * dpi / 96;
+            label.right -= 6 * dpi / 96;
         }
         DrawTextW(
             item.dc,
@@ -1031,7 +1038,7 @@ unsafe fn draw_tile(item: &DrawItem, theme: &PanelTheme) {
             &mut label,
             0x0001 | 0x0004 | 0x0020 | 0x0800,
         );
-        if !back {
+        if !corner {
             if let Some(action) = (item.control_id as usize)
                 .checked_sub(MENU_ID)
                 .and_then(|i| MENU_ACTIONS.get(i))
@@ -1040,8 +1047,8 @@ unsafe fn draw_tile(item: &DrawItem, theme: &PanelTheme) {
                 let language = Language::from_langid(GetUserDefaultUILanguage());
                 let glyph = wide(action.caption(language).0);
                 let mut icon = item.rect;
-                icon.top += 7 * dpi / 96;
-                icon.bottom = icon.top + 30 * dpi / 96;
+                icon.left += 6 * dpi / 96;
+                icon.right = icon.left + 24 * dpi / 96;
                 DrawTextW(
                     item.dc,
                     glyph.as_ptr(),
@@ -1387,7 +1394,15 @@ impl PanelWindow {
             let width = (client.width() - 2 * padding).max(1);
             let table_top = scale(76);
             let table_height = (client.height() - table_top - scale(34)).max(1);
-            if MoveWindow(self.children[0], padding, scale(14), width, scale(48), 1) == 0
+            let heading_padding = scale(if self.page == Page::Home { 40 } else { 56 });
+            if MoveWindow(
+                self.children[0],
+                heading_padding,
+                scale(8),
+                (client.width() - 2 * heading_padding).max(1),
+                scale(48),
+                1,
+            ) == 0
                 || MoveWindow(self.children[1], padding, table_top, width, table_height, 1) == 0
                 || MoveWindow(
                     self.children[2],
@@ -1494,7 +1509,7 @@ impl PanelWindow {
             let dpi = GetDpiForWindow(self.hwnd).max(96);
             let scale = |n: i32| (n * dpi as i32 / 96).max(1);
             let size = if page == Page::Home {
-                (scale(368), scale(266))
+                (scale(HOME_SIZE.0), scale(HOME_SIZE.1))
             } else {
                 (scale(640), scale(520))
             };
@@ -1531,17 +1546,26 @@ impl PanelWindow {
             GetClientRect(self.hwnd, &mut client);
             let tiles = grid(
                 Rect {
-                    left: scale(12),
-                    top: scale(78),
-                    right: client.right - scale(12),
-                    bottom: client.bottom - scale(34),
+                    left: scale(6),
+                    top: scale(66),
+                    right: client.right - scale(6),
+                    bottom: scale(104).min(client.bottom - scale(26)),
                 },
-                3,
-                scale(4),
+                2,
+                scale(1),
             );
-            if tiles.len() != 3 {
+            if tiles.len() != 2 {
                 return Err("work area is too small for menu tiles".into());
             }
+            MoveWindow(
+                self.buttons[2],
+                client.right - scale(32),
+                scale(8),
+                scale(24),
+                scale(24),
+                1,
+            );
+            ShowWindow(self.buttons[2], 8);
             for (index, rect) in tiles.iter().enumerate() {
                 MoveWindow(
                     self.buttons[index],
@@ -2267,7 +2291,9 @@ mod tests {
                 for (index, button) in panel.buttons.iter().enumerate() {
                     assert_eq!(
                         window_style(*button, -16) & 0x10000000 != 0,
-                        if index < 3 {
+                        if index == 2 {
+                            true
+                        } else if index < 2 {
                             page == Page::Home
                         } else {
                             page == Page::Shortcuts
@@ -2276,7 +2302,7 @@ mod tests {
                 }
                 let dpi = GetDpiForWindow(panel.hwnd).max(96) as i32;
                 let size = if page == Page::Home {
-                    (368 * dpi / 96, 266 * dpi / 96)
+                    (HOME_SIZE.0 * dpi / 96, HOME_SIZE.1 * dpi / 96)
                 } else {
                     (640 * dpi / 96, 520 * dpi / 96)
                 };
@@ -2292,6 +2318,44 @@ mod tests {
                     actual, expected,
                     "native placement must follow the page's placement policy"
                 );
+                let mut exit = Rect::default();
+                let mut heading = Rect::default();
+                let mut client = Rect::default();
+                let mut origin = Point::default();
+                GetClientRect(panel.hwnd, &mut client);
+                ClientToScreen(panel.hwnd, &mut origin);
+                GetWindowRect(panel.buttons[2], &mut exit);
+                GetWindowRect(panel.children[0], &mut heading);
+                assert!(
+                    exit.left >= heading.right,
+                    "Exit must not overlap the heading"
+                );
+                assert_eq!(exit.right - origin.x, client.width() - 8 * dpi / 96);
+                assert_eq!(exit.top - origin.y, 8 * dpi / 96);
+                assert_eq!(exit.width(), 24 * dpi / 96);
+                let mut exit_text = [0u16; 64];
+                let length = GetWindowTextW(panel.buttons[2], exit_text.as_mut_ptr(), 64) as usize;
+                assert_eq!(
+                    String::from_utf16_lossy(&exit_text[..length]),
+                    Action::Exit
+                        .menu_label(Language::from_langid(GetUserDefaultUILanguage()), false)
+                );
+                if page == Page::Home {
+                    let mut first = Rect::default();
+                    let mut second = Rect::default();
+                    GetWindowRect(panel.buttons[0], &mut first);
+                    GetWindowRect(panel.buttons[1], &mut second);
+                    assert!((first.width() - second.width()).abs() <= 1);
+                    assert_eq!((first.top, first.bottom), (second.top, second.bottom));
+                    assert_eq!(
+                        first.height(),
+                        104 * dpi / 96 - 66 * dpi / 96 - 2 * (dpi / 96)
+                    );
+                    let margin = 6 * dpi / 96 + dpi / 96;
+                    assert_eq!(first.left - origin.x, margin);
+                    assert_eq!(origin.x + client.right - second.right, margin);
+                    assert_eq!(second.left - first.right, 2 * (dpi / 96));
+                }
                 for mode in [Theme::Light, Theme::Dark, Theme::System] {
                     let colors = Palette::for_theme(
                         mode,
@@ -2338,7 +2402,7 @@ mod tests {
                     let samples: &[(i32, i32)] = if page == Page::Shortcuts {
                         &[(600, 30), (600, 470), (580, 500)]
                     } else {
-                        &[(6, 70), (6, 240)]
+                        &[(6, 70), (6, 110)]
                     };
                     for &(x, y) in samples {
                         assert_eq!(
@@ -2423,8 +2487,8 @@ mod tests {
                     panel.area,
                     (panel.anchor.x, panel.anchor.y),
                     (
-                        368 * GetDpiForWindow(panel.hwnd).max(96) as i32 / 96,
-                        266 * GetDpiForWindow(panel.hwnd).max(96) as i32 / 96
+                        HOME_SIZE.0 * GetDpiForWindow(panel.hwnd).max(96) as i32 / 96,
+                        HOME_SIZE.1 * GetDpiForWindow(panel.hwnd).max(96) as i32 / 96
                     ),
                 )
                 .unwrap(),

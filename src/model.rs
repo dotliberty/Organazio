@@ -187,6 +187,37 @@ mod tests {
     }
 
     #[test]
+    fn two_compact_buttons_share_one_full_width_row() {
+        let row = grid(
+            Rect {
+                left: 6,
+                top: 66,
+                right: 362,
+                bottom: 104,
+            },
+            2,
+            1,
+        );
+        assert_eq!(
+            row,
+            [
+                Rect {
+                    left: 7,
+                    top: 67,
+                    right: 183,
+                    bottom: 103
+                },
+                Rect {
+                    left: 185,
+                    top: 67,
+                    right: 361,
+                    bottom: 103
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn last_row_uses_full_width() {
         let cells = grid(AREA, 5, 0);
         assert_eq!(cells[3].left, AREA.left);
