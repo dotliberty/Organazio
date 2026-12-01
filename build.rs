@@ -67,19 +67,18 @@ fn main() {
         push_word(&mut group, index + 1);
     }
     resource(&mut output, 14, 1, &group);
-    resource(
-        &mut output,
-        24,
-        1,
-        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    let manifest = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="Organazio" version="0.1.0.0" processorArchitecture="*"/>
+  <assemblyIdentity type="win32" name="Organazio" version="{}.0" processorArchitecture="*"/>
   <dependency><dependentAssembly>
     <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0"
       processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
   </dependentAssembly></dependency>
 </assembly>"#,
+        env::var("CARGO_PKG_VERSION").expect("Cargo package version")
     );
+    resource(&mut output, 24, 1, manifest.as_bytes());
     let path = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR")).join("organazio.res");
     fs::write(&path, output).expect("write Windows icon resources");
     println!("cargo:rustc-link-arg={}", path.display());

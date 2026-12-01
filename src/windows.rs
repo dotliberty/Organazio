@@ -1,10 +1,13 @@
 //! All FFI and unsafe boundaries live here; COM stays on the message-loop thread.
 use crate::model::{grid, neighbor, reconcile, Rect};
-use crate::shortcuts::{help_rows, Action, Language, BINDINGS};
+use crate::shortcuts::{help_columns, help_rows, Action, Language, BINDINGS};
+use crate::theme::{Palette, Theme};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 type Handle = *mut c_void;
@@ -14,6 +17,7 @@ type Hresult = i32;
 const WM_TIMER: u32 = 0x0113;
 const WM_HOTKEY: u32 = 0x0312;
 const WM_WAKE: u32 = 0x8001;
+const WM_APPEARANCE: u32 = 0x8002;
 const GAP: i32 = 6;
 static THREAD: AtomicU32 = AtomicU32::new(0);
 
@@ -105,6 +109,32 @@ struct CommonControls {
     classes: u32,
 }
 
+#[repr(C)]
+struct HighContrast {
+    size: u32,
+    flags: u32,
+    scheme: *mut u16,
+}
+
+#[repr(C)]
+struct Notification {
+    from: Hwnd,
+    id: usize,
+    code: u32,
+}
+
+#[repr(C)]
+struct CustomDraw {
+    notification: Notification,
+    stage: u32,
+    dc: Handle,
+    rect: Rect,
+    item: usize,
+    state: u32,
+    data: isize,
+}
+
+type SubclassCallback = unsafe extern "system" fn(Hwnd, u32, usize, isize, usize, usize) -> isize;
 type EventCallback = unsafe extern "system" fn(Handle, u32, Hwnd, i32, i32, u32, u32);
 
 #[link(name = "user32")]
@@ -117,8 +147,12 @@ extern "system" {
     fn GetWindow(hwnd: Hwnd, command: u32) -> Hwnd;
     #[cfg(target_pointer_width = "64")]
     fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
+    #[cfg(target_pointer_width = "64")]
+    fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
     #[cfg(target_pointer_width = "32")]
     fn GetWindowLongW(hwnd: Hwnd, index: i32) -> i32;
+    #[cfg(target_pointer_width = "32")]
+    fn SetWindowLongW(hwnd: Hwnd, index: i32, value: i32) -> i32;
     fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
     fn GetForegroundWindow() -> Hwnd;
     fn GetShellWindow() -> Hwnd;
@@ -176,11 +210,37 @@ extern "system" {
     fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
     fn LoadCursorW(instance: Handle, name: *const u16) -> Handle;
     fn LoadIconW(instance: Handle, name: *const u16) -> Handle;
+    fn SystemParametersInfoW(action: u32, parameter: u32, data: Handle, flags: u32) -> i32;
+    fn GetSysColor(index: i32) -> u32;
+    fn FillRect(dc: Handle, rect: *const Rect, brush: Handle) -> i32;
+    fn DrawTextW(dc: Handle, text: *const u16, count: i32, rect: *mut Rect, format: u32) -> i32;
+    fn InvalidateRect(hwnd: Hwnd, rect: *const Rect, erase: i32) -> i32;
 }
 
 #[link(name = "comctl32")]
 extern "system" {
     fn InitCommonControlsEx(controls: *const CommonControls) -> i32;
+    fn SetWindowSubclass(hwnd: Hwnd, callback: SubclassCallback, id: usize, data: usize) -> i32;
+    fn RemoveWindowSubclass(hwnd: Hwnd, callback: SubclassCallback, id: usize) -> i32;
+    fn DefSubclassProc(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> isize;
+}
+
+#[link(name = "uxtheme")]
+extern "system" {
+    fn SetWindowTheme(hwnd: Hwnd, app: *const u16, id: *const u16) -> Hresult;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegGetValueW(
+        key: Handle,
+        subkey: *const u16,
+        value: *const u16,
+        flags: u32,
+        kind: *mut u32,
+        data: Handle,
+        size: *mut u32,
+    ) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -202,6 +262,13 @@ extern "system" {
         face: *const u16,
     ) -> Handle;
     fn DeleteObject(object: Handle) -> i32;
+    fn CreateSolidBrush(color: u32) -> Handle;
+    fn SetTextColor(dc: Handle, color: u32) -> u32;
+    fn SetBkColor(dc: Handle, color: u32) -> u32;
+    fn SetBkMode(dc: Handle, mode: i32) -> i32;
+    fn SaveDC(dc: Handle) -> i32;
+    fn RestoreDC(dc: Handle, saved: i32) -> i32;
+    fn SelectObject(dc: Handle, object: Handle) -> Handle;
 }
 
 #[link(name = "kernel32")]
@@ -218,6 +285,12 @@ extern "system" {
 #[link(name = "dwmapi")]
 extern "system" {
     fn DwmGetWindowAttribute(hwnd: Hwnd, attribute: u32, value: *mut c_void, size: u32) -> Hresult;
+    fn DwmSetWindowAttribute(
+        hwnd: Hwnd,
+        attribute: u32,
+        value: *const c_void,
+        size: u32,
+    ) -> Hresult;
 }
 
 #[link(name = "ole32")]
@@ -726,12 +799,212 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
+fn system_appearance() -> (Theme, Palette) {
+    let mut value = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    let mut contrast = HighContrast {
+        size: size_of::<HighContrast>() as u32,
+        flags: 0,
+        scheme: null_mut(),
+    };
+    // SAFETY: read-only registry and SPI queries use valid output buffers.
+    unsafe {
+        let preference = RegGetValueW(
+            (0x80000001u32 as i32 as isize) as Handle, // HKEY_CURRENT_USER
+            wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize").as_ptr(),
+            wide("AppsUseLightTheme").as_ptr(),
+            0x10, // RRF_RT_REG_DWORD; reject other registry types.
+            null_mut(),
+            (&mut value as *mut u32).cast(),
+            &mut size,
+        );
+        let contrast_ok = SystemParametersInfoW(
+            0x0042,
+            contrast.size,
+            (&mut contrast as *mut HighContrast).cast(),
+            0,
+        ) != 0;
+        let theme = Theme::from_settings(
+            (preference == 0 && size == 4).then_some(value),
+            !contrast_ok || contrast.flags & 1 != 0,
+        );
+        let system = Palette {
+            background: GetSysColor(5),
+            text: GetSysColor(8),
+            header: GetSysColor(15),
+            header_text: GetSysColor(18),
+        };
+        (theme, Palette::for_theme(theme, system))
+    }
+}
+
+#[derive(Default)]
+struct PanelTheme {
+    colors: Cell<Palette>,
+    background: Cell<Handle>,
+    header: Cell<Handle>,
+    dark: Cell<bool>,
+}
+
+impl PanelTheme {
+    fn update(&self, theme: Theme, colors: Palette) -> Result<bool, String> {
+        let dark = theme == Theme::Dark;
+        if !self.background.get().is_null()
+            && self.colors.get() == colors
+            && self.dark.get() == dark
+        {
+            return Ok(false);
+        }
+        // SAFETY: create owned GDI brushes; replace only when not inside a paint callback.
+        unsafe {
+            let background = CreateSolidBrush(colors.background);
+            let header = CreateSolidBrush(colors.header);
+            if background.is_null() || header.is_null() {
+                let error = last_error("could not create appearance brushes");
+                if !background.is_null() {
+                    DeleteObject(background);
+                }
+                if !header.is_null() {
+                    DeleteObject(header);
+                }
+                return Err(error);
+            }
+            self.colors.set(colors);
+            self.dark.set(dark);
+            for old in [
+                self.background.replace(background),
+                self.header.replace(header),
+            ] {
+                if !old.is_null() {
+                    DeleteObject(old);
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl Drop for PanelTheme {
+    fn drop(&mut self) {
+        // SAFETY: the owner destroys all HWNDs before releasing the last Rc.
+        unsafe {
+            for brush in [self.background.get(), self.header.get()] {
+                if !brush.is_null() {
+                    DeleteObject(brush);
+                }
+            }
+        }
+    }
+}
+
+/// Read only during native callbacks while the owner's Rc is alive.
+unsafe fn panel_theme_pointer(hwnd: Hwnd) -> *const PanelTheme {
+    #[cfg(target_pointer_width = "64")]
+    unsafe {
+        GetWindowLongPtrW(hwnd, -21) as *const PanelTheme
+    }
+    #[cfg(target_pointer_width = "32")]
+    unsafe {
+        GetWindowLongW(hwnd, -21) as *const PanelTheme
+    }
+}
+
+unsafe extern "system" fn themed_list_procedure(
+    hwnd: Hwnd,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    id: usize,
+    parent: usize,
+) -> isize {
+    // SAFETY: the subclass reference is our parent HWND; WM_NOTIFY data is borrowed
+    // only for this call. The Rc outlives both parent and child destruction.
+    unsafe {
+        if message == 0x0082 {
+            RemoveWindowSubclass(hwnd, themed_list_procedure, id);
+        }
+        if message == 0x004e && lparam != 0 {
+            let notification = &*(lparam as *const Notification);
+            let header = SendMessageW(hwnd, 0x101f, 0, 0) as Hwnd;
+            let theme = panel_theme_pointer(parent as Hwnd);
+            if notification.from == header && notification.code as i32 == -12 && !theme.is_null() {
+                let theme = &*theme;
+                let draw = &*(lparam as *const CustomDraw);
+                if !theme.header.get().is_null() && draw.stage == 1 {
+                    // Paint the entire header, including the unused trailing strip.
+                    let saved = SaveDC(draw.dc);
+                    if saved != 0 {
+                        FillRect(draw.dc, &draw.rect, theme.header.get());
+                        SetTextColor(draw.dc, theme.colors.get().header_text);
+                        SetBkMode(draw.dc, 1);
+                        let font = SendMessageW(header, 0x0031, 0, 0) as Handle;
+                        if !font.is_null() {
+                            SelectObject(draw.dc, font);
+                        }
+                        let language = Language::from_langid(GetUserDefaultUILanguage());
+                        let captions = help_columns(language);
+                        for (index, caption) in captions.iter().enumerate() {
+                            let mut rect = Rect::default();
+                            if SendMessageW(
+                                header,
+                                0x1207,
+                                index,
+                                (&mut rect as *mut Rect) as isize,
+                            ) == 0
+                            {
+                                continue;
+                            }
+                            rect.left += (8 * GetDpiForWindow(header).max(96) / 96) as i32;
+                            let caption = wide(caption);
+                            DrawTextW(
+                                draw.dc,
+                                caption.as_ptr(),
+                                (caption.len() - 1) as i32,
+                                &mut rect,
+                                0x0004 | 0x0020 | 0x0800 | 0x8000,
+                            );
+                        }
+                        RestoreDC(draw.dc, saved);
+                        return 4; // CDRF_SKIPDEFAULT
+                    }
+                }
+            }
+        }
+        DefSubclassProc(hwnd, message, wparam, lparam)
+    }
+}
+
 unsafe extern "system" fn help_procedure(
     hwnd: Hwnd,
     message: u32,
     wparam: usize,
     lparam: isize,
 ) -> isize {
+    // SAFETY: the pointer is attached before creating children and remains alive
+    // through DestroyWindow. Painting uses shared references and Cell values.
+    unsafe {
+        if matches!(message, 0x001a | 0x0015 | 0x031a) {
+            PostMessageW(hwnd, WM_APPEARANCE, 0, 0);
+        }
+        let theme = panel_theme_pointer(hwnd);
+        if !theme.is_null() {
+            let theme = &*theme;
+            if !theme.background.get().is_null() {
+                if message == 0x0014 {
+                    let mut rect = Rect::default();
+                    GetClientRect(hwnd, &mut rect);
+                    FillRect(wparam as Handle, &rect, theme.background.get());
+                    return 1;
+                }
+                if message == 0x0138 {
+                    SetTextColor(wparam as Handle, theme.colors.get().text);
+                    SetBkColor(wparam as Handle, theme.colors.get().background);
+                    SetBkMode(wparam as Handle, 1);
+                    return theme.background.get() as isize;
+                }
+            }
+        }
+    }
     if message == 0x0010 // WM_CLOSE: never quit the manager when the panel closes.
         || message == 0x02e0 // WM_DPICHANGED: recompute fonts/layout on the next opening.
         || (message == 0x0006 && wparam & 0xffff == 0)
@@ -753,6 +1026,7 @@ struct HelpWindow {
     children: [Hwnd; 3], // Heading, report list, dismissal hint.
     fonts: [Handle; 2],
     previous: Option<WindowId>,
+    theme: Option<Rc<PanelTheme>>,
 }
 
 impl HelpWindow {
@@ -781,7 +1055,7 @@ impl HelpWindow {
                 // MAKEINTRESOURCE: Win32 interprets this value as an ID, not an address.
                 icon: LoadIconW(instance, std::ptr::without_provenance::<u16>(1)),
                 cursor: LoadCursorW(null_mut(), 32512usize as *const u16),
-                background: 6usize as Handle, // System COLOR_WINDOW brush, not owned.
+                background: null_mut(), // Painted using the active palette.
                 menu: null(),
                 name: name.as_ptr(),
             };
@@ -805,6 +1079,12 @@ impl HelpWindow {
             if self.hwnd.is_null() {
                 return Err(last_error("could not create the shortcut panel"));
             }
+            let theme = Rc::new(PanelTheme::default());
+            #[cfg(target_pointer_width = "64")]
+            SetWindowLongPtrW(self.hwnd, -21, Rc::as_ptr(&theme) as isize);
+            #[cfg(target_pointer_width = "32")]
+            SetWindowLongW(self.hwnd, -21, Rc::as_ptr(&theme) as i32);
+            self.theme = Some(theme);
             for (index, control) in ["STATIC", "SysListView32", "STATIC"].iter().enumerate() {
                 let extra = if index == 1 {
                     0x0001 | 0x0004 | 0x0008 | 0x8000
@@ -832,6 +1112,53 @@ impl HelpWindow {
                 }
             }
             SendMessageW(self.children[1], 0x1036, 0, 0x10000 | 0x0020 | 0x4000);
+            if SetWindowSubclass(
+                self.children[1],
+                themed_list_procedure,
+                1,
+                self.hwnd as usize,
+            ) == 0
+            {
+                let error = last_error("could not attach the themed table header");
+                self.destroy();
+                return Err(error);
+            }
+            SetWindowTheme(self.children[1], wide("Explorer").as_ptr(), null());
+            let header = SendMessageW(self.children[1], 0x101f, 0, 0) as Hwnd;
+            SetWindowTheme(header, wide("").as_ptr(), wide("").as_ptr());
+        }
+        Ok(())
+    }
+
+    fn refresh_theme(&self) -> Result<(), String> {
+        let (appearance, colors) = system_appearance();
+        self.apply_theme(appearance, colors)
+    }
+
+    fn apply_theme(&self, appearance: Theme, colors: Palette) -> Result<(), String> {
+        let Some(theme) = &self.theme else {
+            return Ok(());
+        };
+        let changed = theme.update(appearance, colors)?;
+        // SAFETY: HWNDs remain owned; list messages carry COLORREF values, not pointers.
+        unsafe {
+            let list = self.children[1];
+            SendMessageW(list, 0x1001, 0, colors.background as isize);
+            SendMessageW(list, 0x1024, 0, colors.text as isize);
+            SendMessageW(list, 0x1026, 0, colors.background as isize);
+            if changed {
+                let dark = i32::from(appearance == Theme::Dark);
+                DwmSetWindowAttribute(self.hwnd, 20, (&dark as *const i32).cast(), 4);
+            }
+            for child in [
+                self.hwnd,
+                self.children[0],
+                list,
+                self.children[2],
+                SendMessageW(list, 0x101f, 0, 0) as Hwnd,
+            ] {
+                InvalidateRect(child, null(), 1);
+            }
         }
         Ok(())
     }
@@ -938,11 +1265,12 @@ impl HelpWindow {
             }
             let icon_width = scale(44).min(width / 8);
             let key_width = scale(260).min(width / 2);
+            let captions = help_columns(language);
             let columns = [
-                ("", icon_width),
-                (language.text("Shortcut", "Клавиши"), key_width),
+                (captions[0], icon_width),
+                (captions[1], key_width),
                 (
-                    language.text("Action", "Действие"),
+                    captions[2],
                     (width - icon_width - key_width - scale(20)).max(1),
                 ),
             ];
@@ -1048,6 +1376,7 @@ impl HelpWindow {
             Language::from_langid(unsafe { GetUserDefaultUILanguage() }),
             dpi,
         )?;
+        self.refresh_theme()?;
         let mut pid = 0;
         unsafe {
             GetWindowThreadProcessId(foreground, &mut pid);
@@ -1116,6 +1445,7 @@ impl HelpWindow {
         self.children = [null_mut(); 3];
         self.fonts = [null_mut(); 2];
         self.previous = None;
+        self.theme = None;
     }
 }
 
@@ -1245,7 +1575,10 @@ pub fn run() -> Result<(), String> {
     if resources.timer == 0 {
         return Err(last_error("could not create the timer"));
     }
-    eprintln!("Organazio: running. Alt+Shift+P to pause, Alt+Shift+E to exit.");
+    eprintln!(
+        "Organazio v{}: running. Alt+Shift+P to pause, Alt+Shift+E to exit.",
+        env!("CARGO_PKG_VERSION")
+    );
     let mut state = State::new();
     loop {
         // SAFETY: msg is a valid output structure; no HWND filter is applied.
@@ -1298,6 +1631,11 @@ pub fn run() -> Result<(), String> {
             WM_TIMER if msg.hwnd.is_null() && msg.wparam == resources.timer => {
                 state.refresh(&desktops)
             }
+            WM_APPEARANCE if !msg.hwnd.is_null() && msg.hwnd == help.hwnd => {
+                if let Err(error) = help.refresh_theme() {
+                    eprintln!("Organazio: {error}");
+                }
+            }
             _ => {
                 // SAFETY: standard dispatch, including internal COM messages.
                 unsafe {
@@ -1314,12 +1652,183 @@ pub fn run() -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetDC(hwnd: Hwnd) -> Handle;
+        fn ReleaseDC(hwnd: Hwnd, dc: Handle) -> i32;
+        fn SetThreadDpiAwarenessContext(context: Handle) -> Handle;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateCompatibleDC(dc: Handle) -> Handle;
+        fn CreateCompatibleBitmap(dc: Handle, width: i32, height: i32) -> Handle;
+        fn DeleteDC(dc: Handle) -> i32;
+        fn GetPixel(dc: Handle, x: i32, y: i32) -> u32;
+    }
+
+    struct DpiGuard(Handle);
+    impl Drop for DpiGuard {
+        fn drop(&mut self) {
+            // SAFETY: restore only this test thread's previous awareness context.
+            unsafe {
+                SetThreadDpiAwarenessContext(self.0);
+            }
+        }
+    }
+
+    struct Capture {
+        dc: Handle,
+        bitmap: Handle,
+        old: Handle,
+    }
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            // SAFETY: restore the DC's old bitmap before deleting owned GDI resources.
+            unsafe {
+                SelectObject(self.dc, self.old);
+                DeleteObject(self.bitmap);
+                DeleteDC(self.dc);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "opt-in native hidden-window rendering; no system preference changes"]
+    fn native_panel_palettes() {
+        // SAFETY: all HWNDs, buffers, and drawing resources below belong to this test.
+        // No COM desktop manager, hooks, global hotkeys, or other application HWNDs.
+        unsafe {
+            let _dpi = DpiGuard(SetThreadDpiAwarenessContext(-4isize as Handle));
+            let mut panel = HelpWindow::default();
+            panel
+                .create(Rect {
+                    left: 0,
+                    top: 0,
+                    right: 720,
+                    bottom: 600,
+                })
+                .unwrap();
+            assert_ne!(
+                SetWindowPos(panel.hwnd, null_mut(), 0, 0, 720, 600, 0x0014),
+                0
+            );
+            panel.populate(Language::English, 96).unwrap();
+            let screen = GetDC(null_mut());
+            let dc = CreateCompatibleDC(screen);
+            let bitmap = CreateCompatibleBitmap(screen, 720, 600);
+            ReleaseDC(null_mut(), screen);
+            assert!(!dc.is_null() && !bitmap.is_null());
+            let _capture = Capture {
+                dc,
+                bitmap,
+                old: SelectObject(dc, bitmap),
+            };
+            let header = SendMessageW(panel.children[1], 0x101f, 0, 0) as Hwnd;
+            let mut root_rect = Rect::default();
+            let mut header_rect = Rect::default();
+            assert_ne!(GetWindowRect(panel.hwnd, &mut root_rect), 0);
+            assert_ne!(GetWindowRect(header, &mut header_rect), 0);
+            for mode in [Theme::Light, Theme::Dark, Theme::System] {
+                let colors = Palette::for_theme(
+                    mode,
+                    Palette {
+                        background: 0,
+                        text: 0xffffff,
+                        header: 0,
+                        header_text: 0xffffff,
+                    },
+                );
+                panel.apply_theme(mode, colors).unwrap();
+                let brush = panel.theme.as_ref().unwrap().background.get();
+                panel.apply_theme(mode, colors).unwrap();
+                assert_eq!(
+                    brush,
+                    panel.theme.as_ref().unwrap().background.get(),
+                    "unchanged colors must reuse brushes"
+                );
+                assert_eq!(
+                    SendMessageW(panel.children[1], 0x1000, 0, 0) as u32,
+                    colors.background
+                );
+                assert_eq!(
+                    SendMessageW(panel.children[1], 0x1023, 0, 0) as u32,
+                    colors.text
+                );
+                // WM_PRINT without PRF_CHECKVISIBLE renders our hidden native controls.
+                SendMessageW(panel.hwnd, 0x0317, dc as usize, 0x001e);
+                assert_eq!(
+                    GetPixel(dc, 6, 6),
+                    colors.background,
+                    "{mode:?} panel background"
+                );
+                for (x, y) in [(650, 30), (650, 530), (650, 580)] {
+                    assert_eq!(
+                        GetPixel(dc, x, y),
+                        colors.background,
+                        "{mode:?} title/table/footer background at {x},{y}"
+                    );
+                }
+                assert_eq!(
+                    GetPixel(
+                        dc,
+                        header_rect.right - root_rect.left - 30,
+                        header_rect.top - root_rect.top + 3
+                    ),
+                    colors.header,
+                    "{mode:?} header background"
+                );
+            }
+            // A real WM_SETTINGCHANGE must queue the same update consumed by run().
+            SendMessageW(panel.hwnd, 0x001a, 0, 0);
+            let mut message: Msg = std::mem::zeroed();
+            assert_ne!(
+                PeekMessageW(&mut message, panel.hwnd, WM_APPEARANCE, WM_APPEARANCE, 1),
+                0
+            );
+            panel.refresh_theme().unwrap();
+            assert_eq!(
+                panel.theme.as_ref().unwrap().colors.get(),
+                system_appearance().1
+            );
+            assert_eq!(
+                IsWindowVisible(panel.hwnd),
+                0,
+                "test window must stay hidden"
+            );
+        }
+    }
+
     #[test]
     fn ffi_structures_match_windows_abi() {
         assert_eq!(size_of::<Guid>(), 16);
         assert_eq!(size_of::<Rect>(), 16);
         assert_eq!(size_of::<MonitorInfo>(), 40);
         assert_eq!(size_of::<DesktopVtable>(), 6 * size_of::<usize>());
+        assert_eq!(
+            size_of::<HighContrast>(),
+            if cfg!(target_pointer_width = "64") {
+                16
+            } else {
+                12
+            }
+        );
+        assert_eq!(
+            size_of::<Notification>(),
+            if cfg!(target_pointer_width = "64") {
+                24
+            } else {
+                12
+            }
+        );
+        assert_eq!(
+            size_of::<CustomDraw>(),
+            if cfg!(target_pointer_width = "64") {
+                80
+            } else {
+                48
+            }
+        );
         assert_eq!(
             size_of::<ListColumn>(),
             if cfg!(target_pointer_width = "64") {

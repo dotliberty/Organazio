@@ -73,6 +73,14 @@ pub struct HelpRow {
     pub description: &'static str,
 }
 
+pub fn help_columns(language: Language) -> [&'static str; 3] {
+    [
+        "",
+        language.text("Shortcut", "Клавиши"),
+        language.text("Action", "Действие"),
+    ]
+}
+
 impl Action {
     fn caption(self, language: Language) -> (&'static str, &'static str) {
         let (emoji, english, russian) = match self {

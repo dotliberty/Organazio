@@ -2,6 +2,7 @@
 
 mod model;
 mod shortcuts;
+mod theme;
 #[cfg(windows)]
 mod windows;
 

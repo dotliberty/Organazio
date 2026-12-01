@@ -5,7 +5,7 @@
 <h1 align="center">Organazio</h1>
 <p align="center">A small native Windows tiling manager. Real Windows desktops. No webview.</p>
 
-**Experimental v0.1.0.** Written in Rust using Win32, DWM, and the documented `IVirtualDesktopManager` API. One process, no GUI framework, no third-party Rust dependencies, no custom compositor, and no replacement desktop system.
+**Version 1.1.0.** Written in Rust using Win32, DWM, and the documented `IVirtualDesktopManager` API. One process, no GUI framework, no third-party Rust dependencies, no custom compositor, and no replacement desktop system. Virtual-desktop compatibility still has the limitations described below; a version number is not a stability guarantee.
 
 Organazio arranges eligible windows into an even grid on each monitor of the current native Windows virtual desktop. It provides GlazeWM-style directional controls without hiding windows to imitate workspaces.
 
@@ -39,7 +39,13 @@ The executable is unsigned. Windows may show a SmartScreen warning. Do not disab
 
 Bindings are based on the [GlazeWM sample configuration](https://github.com/glzr-io/glazewm/blob/main/resources/assets/sample-config.yaml), but Organazio is not a compatible reimplementation. Alt+F uses native maximization, not fullscreen. Shortcuts are defined in the single `BINDINGS` table in `src/shortcuts.rs`. A registration conflict aborts startup and releases acquired resources.
 
-The working tree adds an Alt+H shortcut panel; it is not included in the original v0.1.0 download. Alt+H intentionally replaces the old focus-left alias; Alt+Left still focuses left. The panel shows emoji, shortcuts, and descriptions generated from the same binding registry used for registration. It is a lazily created native Win32 window, not a webview or another process. Repeating Alt+H, pressing Esc, or activating another application dismisses it. Help remains available while management is paused. The Windows user-interface language selects Russian or English automatically; unsupported languages fall back to English. This follows the display language, not the current keyboard layout. Native font rendering may display emoji in monochrome.
+Version 1.1.0 includes the Alt+H shortcut panel; it is not included in the original v0.1.0 download. Alt+H intentionally replaces the old focus-left alias; Alt+Left still focuses left. The panel shows emoji, shortcuts, and descriptions generated from the same binding registry used for registration. It is a lazily created native Win32 window, not a webview or another process. Repeating Alt+H, pressing Esc, or activating another application dismisses it. Help remains available while management is paused. The Windows user-interface language selects Russian or English automatically; unsupported languages fall back to English. This follows the display language, not the current keyboard layout. Native font rendering may display emoji in monochrome.
+
+### Automatic appearance
+
+The panel follows the Windows **app** color mode (Settings → Personalization → Colors → Choose your mode), independently of the shell/taskbar mode. It checks the current user's `AppsUseLightTheme` preference when opened and responds to Windows setting, theme, and system-color notifications while alive. No theme polling, additional thread, or change to Windows settings is needed.
+
+Both modes cover the panel background, text, table, column headings, and footer. High Contrast takes priority and uses Windows system colors. A missing, invalid, or unreadable preference also falls back to system colors. Native selection indicators and scrollbars remain Windows-owned. No undocumented dark-mode ordinals or private theme-class names are used.
 
 ## Behavior
 
@@ -85,7 +91,7 @@ cargo build --release
 
 ### GNU without MSVC
 
-The GNU Rust toolchain may lack the DWM import library, and its GCC linker may fail on Unicode paths. The following commands use Rust's bundled LLVM linker and generate an import library for the real system `dwmapi.dll`. They do not generate or replace a DLL.
+The GNU Rust toolchain may lack the DWM/UXTheme import libraries, and its GCC linker may fail on Unicode paths. The following commands use Rust's bundled LLVM linker and generate import libraries for the real system `dwmapi.dll` and `uxtheme.dll`. They do not generate or replace DLLs.
 
 Install `stable-x86_64-pc-windows-gnu` first. For an isolated installation, set `RUSTUP_HOME` and `CARGO_HOME` and invoke cargo/rustup using their full paths.
 
@@ -94,9 +100,12 @@ $sysroot = (& rustup run stable-x86_64-pc-windows-gnu rustc --print sysroot)
 $lld = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-gnu\bin\rust-lld.exe'
 $native = Join-Path $PWD 'target\bootstrap'
 New-Item -ItemType Directory -Force $native | Out-Null
-"LIBRARY dwmapi.dll`nEXPORTS`nDwmGetWindowAttribute" |
+"LIBRARY dwmapi.dll`nEXPORTS`nDwmGetWindowAttribute`nDwmSetWindowAttribute" |
     Set-Content -Encoding ascii (Join-Path $native 'dwmapi.def')
 & $lld -flavor link /lib "/def:$native\dwmapi.def" /machine:x64 "/out:$native\libdwmapi.a"
+"LIBRARY uxtheme.dll`nEXPORTS`nSetWindowTheme" |
+    Set-Content -Encoding ascii (Join-Path $native 'uxtheme.def')
+& $lld -flavor link /lib "/def:$native\uxtheme.def" /machine:x64 "/out:$native\libuxtheme.a"
 $env:CARGO_ENCODED_RUSTFLAGS = @(
     "-Lnative=$native", '-Clinker-flavor=ld.lld', "-Clinker=$lld"
 ) -join [char]31
@@ -123,6 +132,7 @@ Organazio/
     main.rs               entry point
     model.rs              pure geometry, window ordering, unit tests
     shortcuts.rs          shared action/binding registry, help rows, localization
+    theme.rs              pure appearance selection, palettes, contrast tests
     windows.rs            Win32/COM, events, hotkeys, native panel, layout application
 ```
 
@@ -145,6 +155,12 @@ The implementation stays in one package. No plugin engine or unnecessary abstrac
 - `HelpWindow::toggle` lazily registers a Win32 class and creates a tool-window panel with a native report-list control, heading, and dismissal hint. It centers on the foreground monitor, scales to that monitor's DPI, caps its size to the work area, and uses the existing message loop. It has no additional timer or thread.
 - `HelpWindow::dismiss_key` handles Escape from any panel child; `hide` restores the previous window only if it is still alive and belongs to the current desktop. Losing activation hides without stealing focus. A DPI change hides the panel so the next opening can lay it out correctly.
 - The panel is recreated if its existing HWND belongs to another native desktop, rather than relying on undocumented desktop APIs or retaining a tool window on the wrong desktop.
+- `Theme::from_settings` gives High Contrast priority, maps `AppsUseLightTheme` values 0/1 to dark/light, and falls back to system colors for missing or invalid values. `Palette::for_theme` owns reusable RGB colors and remains independent of Win32.
+- `system_appearance` reads the current user's app-color preference with `RegGetValueW` and checks High Contrast using `SystemParametersInfoW`. It never writes registry or system settings.
+- `PanelTheme` owns reusable background/header brushes and interior-mutable palette data shared with native callbacks through a stable `Rc` allocation. The parent HWND's user data is valid until the parent and all children have been destroyed.
+- `HelpWindow::refresh_theme` applies table colors, updates parent/static-control painting, repaints column headings, and requests the documented DWM dark non-client appearance. It runs on open or queued setting/theme notifications, not the layout timer.
+- `apply_theme` is the shared application path for automatic appearance and the opt-in hidden-window integration test. The test renders both palettes without changing Windows preferences or running the tiling manager.
+- A documented ListView subclass handles header `NM_CUSTOMDRAW`; shared localized column captions are used for both table creation and header painting. This avoids a permanently light native header without replacing the table or introducing a GUI framework. Windows retains native row selection and scrolling.
 - Panel fonts and child windows are reused while open, refreshed on the next opening, and released when the manager exits. Initialization failure reports an error without stopping window management. Our process's windows are already excluded from tiling. The help action is dispatched before paused/desktop-dependent commands.
 - `build.rs` reads the checked-in ICO, validates its directory and bounds, packages its images and group directory into a standard Windows `.res`, and passes it to the linker. It also embeds a small Common Controls v6 manifest so native table controls use the themed Windows implementation. The build remains dependency-free and does not need a resource compiler. The executable currently uses the simplified vector icon; the README uses the owner's separate illustration.
 
@@ -154,6 +170,12 @@ No undocumented Explorer COM vtables, fake desktop hiding, automatic focus steal
 
 ### Verification
 
+The opt-in native appearance test creates only its own hidden panel, checks actual painted background/header pixels and native table colors for light, dark, and a system-color palette, then checks the setting-notification path. It does not register hotkeys, initialize tiling, move other windows, or write Windows settings:
+
+```powershell
+cargo test native_panel_palettes -- --ignored --test-threads=1
+```
+
 The initial prototype passed formatting, Clippy with `-D warnings`, and seven unit tests on Rust 1.100.1, `x86_64-pc-windows-gnu`. Tests cover grid bounds and overlap, negative monitor coordinates, tiny work areas, incomplete rows, directional neighbors, ordering, unique bindings, emergency controls, and FFI structure sizes. They do not validate real desktop transitions.
 
 The process was subsequently launched for interactive testing. No complete results for desktop-switch correctness, DPI, Explorer restarts, UAC, or resource consumption have been recorded.
@@ -162,11 +184,13 @@ The branded Organazio release build also passed formatting, all seven tests, and
 
 The local Alt+H update passed formatting, warning-free Clippy, release compilation, and ten tests, including help coverage of every binding, alias grouping, Russian/English translations, language fallback, and native structure sizes. An interactive check found 18 native table rows and correctly selected Russian for Windows UI language `0x0419`; a panel-only capture confirmed readable text and emoji glyphs. Escape was delivered to the list control and the panel was subsequently hidden while the manager remained alive. Desktop transitions with the panel, other DPI settings, pause interaction, and other UI languages still need interactive coverage. Synthetic thread messages may be denied foreground activation by Windows; no foreground-lock restrictions are bypassed.
 
+Version 1.1.0 passed formatting, warning-free Clippy, release compilation, 14 regular tests, and the separately invoked native appearance test. The native test checks painted title, table, footer, and header backgrounds in light/dark/system-color palettes, native table text colors, brush reuse, and delivery of a setting-change notification. The installed v1.1.0 process started successfully and its table background matched the existing Windows dark-app preference. Windows appearance settings were not changed during verification. Real High Contrast transitions and a full multi-monitor/DPI compatibility matrix remain manual-test work.
+
 Before calling a release stable, test two desktops and two monitors, rapid switching, moving windows between desktops, minimize/restore, floating and pinned windows, DPI changes, monitor reconnection, Explorer restart, pause, and exit. Save work before testing.
 
 ## Roadmap
 
-- Remove the console in release builds using the Windows subsystem, while retaining bounded file diagnostics and a visible startup-error path. Deferred at the user's request; not part of v0.1.0.
+- Remove the console in release builds using the Windows subsystem, while retaining bounded file diagnostics and a visible startup-error path. Deferred at the user's request; still not implemented in v1.1.0.
 - Complete and record the native desktop compatibility matrix and idle CPU/memory measurements.
 - Consider configurable exclusions and bindings only after the desktop behavior is reliable.
 - Evolve the Alt+H panel into a small Flow Launcher-like command/search surface without a webview. This iteration adds only shortcut help: no application indexing, search service, plugins, or extra background process.

@@ -1,0 +1,111 @@
+#![cfg_attr(not(windows), allow(dead_code))]
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Theme {
+    Light,
+    Dark,
+    System,
+}
+
+impl Theme {
+    pub fn from_settings(apps_use_light: Option<u32>, high_contrast: bool) -> Self {
+        match (apps_use_light, high_contrast) {
+            (_, true) => Self::System,
+            (Some(0), false) => Self::Dark,
+            (Some(1), false) => Self::Light,
+            _ => Self::System,
+        }
+    }
+}
+
+/// Windows COLORREF uses 0x00BBGGRR, not an RGB hex literal.
+pub const fn rgb(red: u8, green: u8, blue: u8) -> u32 {
+    red as u32 | (green as u32) << 8 | (blue as u32) << 16
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Palette {
+    pub background: u32,
+    pub text: u32,
+    pub header: u32,
+    pub header_text: u32,
+}
+
+impl Palette {
+    pub fn for_theme(theme: Theme, system: Self) -> Self {
+        match theme {
+            Theme::Light => Self {
+                background: rgb(247, 249, 252),
+                text: rgb(23, 32, 44),
+                header: rgb(233, 237, 243),
+                header_text: rgb(23, 32, 44),
+            },
+            Theme::Dark => Self {
+                background: rgb(23, 26, 32),
+                text: rgb(237, 242, 247),
+                header: rgb(34, 40, 51),
+                header_text: rgb(237, 242, 247),
+            },
+            Theme::System => system,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn follows_app_preference_with_high_contrast_priority() {
+        assert_eq!(Theme::from_settings(Some(0), false), Theme::Dark);
+        assert_eq!(Theme::from_settings(Some(1), false), Theme::Light);
+        for value in [None, Some(0), Some(1), Some(99)] {
+            assert_eq!(Theme::from_settings(value, true), Theme::System);
+        }
+    }
+
+    #[test]
+    fn unknown_or_missing_preference_preserves_system_colors() {
+        for value in [None, Some(2), Some(u32::MAX)] {
+            assert_eq!(Theme::from_settings(value, false), Theme::System);
+        }
+        let system = Palette {
+            background: 1,
+            text: 2,
+            header: 3,
+            header_text: 4,
+        };
+        assert_eq!(Palette::for_theme(Theme::System, system), system);
+    }
+
+    #[test]
+    fn colorref_channel_order_is_explicit() {
+        assert_eq!(rgb(0x12, 0x34, 0x56), 0x00563412);
+    }
+
+    fn luminance(color: u32) -> f64 {
+        let channel = |shift: u32| {
+            let value = f64::from((color >> shift) & 255u32) / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        channel(0) * 0.2126 + channel(8) * 0.7152 + channel(16) * 0.0722
+    }
+
+    #[test]
+    fn both_palettes_have_high_text_contrast() {
+        for theme in [Theme::Light, Theme::Dark] {
+            let palette = Palette::for_theme(theme, Palette::default());
+            for (background, text) in [
+                (palette.background, palette.text),
+                (palette.header, palette.header_text),
+            ] {
+                let (a, b) = (luminance(background), luminance(text));
+                assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 7.0);
+            }
+        }
+    }
+}
