@@ -118,20 +118,17 @@ pub fn rect_at(work: Rect, position: (i32, i32), size: (i32, i32)) -> Option<Rec
     })
 }
 
-/// Place below the cursor, flip above near the bottom, and clamp to the work area.
-pub fn popup_rect(work: Rect, cursor: (i32, i32), size: (i32, i32), gap: i32) -> Option<Rect> {
-    let mut rect = rect_at(work, cursor, size)?;
-    let height = rect.height();
-    let below = cursor.1.saturating_add(gap.max(0));
-    let top = if below.saturating_add(height) <= work.bottom {
-        below
-    } else {
-        cursor.1.saturating_sub(gap.max(0)).saturating_sub(height)
-    }
-    .clamp(work.top, work.bottom - height);
-    rect.top = top;
-    rect.bottom = top + height;
-    Some(rect)
+/// Center the fitted menu on the cursor, then clamp to the work area.
+pub fn popup_rect(work: Rect, cursor: (i32, i32), size: (i32, i32)) -> Option<Rect> {
+    let fitted = rect_at(work, cursor, size)?;
+    rect_at(
+        work,
+        (
+            cursor.0.saturating_sub(fitted.width() / 2),
+            cursor.1.saturating_sub(fitted.height() / 2),
+        ),
+        size,
+    )
 }
 
 pub fn centered_rect(work: Rect, size: (i32, i32)) -> Option<Rect> {
@@ -230,15 +227,26 @@ mod tests {
     }
 
     #[test]
-    fn popup_uses_cursor_and_flips_at_bottom_without_leaving_monitor() {
-        let below = popup_rect(AREA, (-1000, 100), (368, 260), 12).unwrap();
-        assert_eq!((below.left, below.top), (-1000, 112));
-        let edge = popup_rect(AREA, (-5, 1070), (368, 260), 12).unwrap();
+    fn popup_centers_on_cursor_and_clamps_at_monitor_edges() {
+        let middle = popup_rect(AREA, (-1000, 500), (368, 260)).unwrap();
+        assert_eq!((middle.left, middle.top), (-1184, 370));
+        let edge = popup_rect(AREA, (-5, 1070), (368, 260)).unwrap();
         assert_eq!(edge.right, AREA.right);
-        assert_eq!(edge.bottom, 1058);
-        let oversized = popup_rect(AREA, (-5000, -5000), (5000, 5000), 12).unwrap();
+        assert_eq!(edge.bottom, AREA.bottom);
+        let oversized = popup_rect(AREA, (-5000, -5000), (5000, 5000)).unwrap();
         assert_eq!(oversized, AREA);
-        assert!(popup_rect(Rect::default(), (0, 0), (368, 260), 12).is_none());
+        assert!(popup_rect(Rect::default(), (0, 0), (368, 260)).is_none());
+        for cursor in [(i32::MIN, i32::MIN), (i32::MAX, i32::MAX), (-1920, 0)] {
+            let rect = popup_rect(AREA, cursor, (369, 267)).unwrap();
+            assert!(rect.left >= AREA.left && rect.top >= AREA.top);
+            assert!(rect.right <= AREA.right && rect.bottom <= AREA.bottom);
+        }
+        let odd = popup_rect(AREA, (-1000, 500), (369, 267)).unwrap();
+        assert_eq!(
+            (odd.left + odd.width() / 2, odd.top + odd.height() / 2),
+            (-1000, 500)
+        );
+        assert!(popup_rect(AREA, (0, 0), (0, 260)).is_none());
     }
 
     #[test]

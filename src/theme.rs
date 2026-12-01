@@ -1,5 +1,19 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
+/// Original lowercase "organazio", four columns per glyph, one column between.
+/// A fixed bitmap gives terminal-block lettering without bundled font assets.
+pub const WORDMARK: [[u8; 7]; 9] = [
+    [0, 15, 9, 9, 9, 15, 0],  // o
+    [0, 14, 9, 8, 8, 8, 0],   // r
+    [0, 15, 9, 9, 15, 1, 14], // g
+    [0, 14, 1, 15, 9, 15, 0], // a
+    [0, 14, 9, 9, 9, 9, 0],   // n
+    [0, 14, 1, 15, 9, 15, 0], // a
+    [0, 15, 1, 2, 4, 15, 0],  // z
+    [2, 0, 6, 2, 2, 7, 0],    // i
+    [0, 15, 9, 9, 9, 15, 0],  // o
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Theme {
     Light,

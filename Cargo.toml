@@ -1,6 +1,6 @@
 [package]
 name = "organazio"
-version = "1.2.1"
+version = "1.2.2"
 edition = "2021"
 publish = false
 description = "A minimal native tiling manager for Windows virtual desktops"

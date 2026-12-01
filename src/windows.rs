@@ -3,7 +3,7 @@ use crate::model::{centered_rect, drag_position, grid, neighbor, popup_rect, rec
 use crate::shortcuts::{
     help_columns, help_rows, Action, ActionSource, Language, BINDINGS, MENU_ACTIONS,
 };
-use crate::theme::{Palette, Theme};
+use crate::theme::{Palette, Theme, WORDMARK};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::c_void;
@@ -931,6 +931,52 @@ unsafe fn panel_theme_pointer(hwnd: Hwnd) -> *const PanelTheme {
     }
 }
 
+/// Paint original terminal-block lettering in the existing draggable heading.
+unsafe fn draw_wordmark(item: &DrawItem, theme: &PanelTheme) {
+    // SAFETY: the owner-draw DC is borrowed; stock brushes require no allocation.
+    unsafe {
+        let saved = SaveDC(item.dc);
+        if saved == 0 {
+            return;
+        }
+        FillRect(item.dc, &item.rect, theme.background.get());
+        let dpi = GetDpiForWindow(item.hwnd).max(96) as i32;
+        let columns = WORDMARK.len() as i32 * 5 - 1;
+        let shadow = (dpi / 96).max(1);
+        let cx = (7 * dpi / 96)
+            .min((item.rect.width() - shadow) / columns)
+            .max(1);
+        let cy = (6 * dpi / 96).min((item.rect.height() - shadow) / 7).max(1);
+        let left = item.rect.left + (item.rect.width() - columns * cx - shadow) / 2;
+        let top = item.rect.top + (item.rect.height() - 7 * cy - shadow) / 2;
+        for (offset, color) in [
+            (shadow, theme.colors.get().header),
+            (0, theme.colors.get().text),
+        ] {
+            SetDCBrushColor(item.dc, color);
+            for (index, glyph) in WORDMARK.iter().enumerate() {
+                for (row, bits) in glyph.iter().enumerate() {
+                    for column in 0..4 {
+                        if bits & (1 << (3 - column)) == 0 {
+                            continue;
+                        }
+                        let x = left + (index as i32 * 5 + column) * cx + offset;
+                        let y = top + row as i32 * cy + offset;
+                        let rect = Rect {
+                            left: x,
+                            top: y,
+                            right: x + cx,
+                            bottom: y + cy,
+                        };
+                        FillRect(item.dc, &rect, GetStockObject(18));
+                    }
+                }
+            }
+        }
+        RestoreDC(item.dc, saved);
+    }
+}
+
 /// Draw all menu tiles with the same fonts, palette, and native focus state.
 unsafe fn draw_tile(item: &DrawItem, theme: &PanelTheme) {
     // SAFETY: WM_DRAWITEM borrows this DC; SaveDC/RestoreDC preserve its state.
@@ -1058,6 +1104,10 @@ unsafe extern "system" fn panel_procedure(
                         draw_tile(item, theme);
                         return 1;
                     }
+                    if item.control_type == 5 {
+                        draw_wordmark(item, theme);
+                        return 1;
+                    }
                 }
                 if message == 0x0014 {
                     let mut rect = Rect::default();
@@ -1095,7 +1145,7 @@ unsafe extern "system" fn panel_procedure(
 struct PanelWindow {
     hwnd: Hwnd,
     children: [Hwnd; 3], // Heading, report list, dismissal hint.
-    fonts: [Handle; 4],
+    fonts: [Handle; 2],
     font_dpi: u32,
     buttons: [Hwnd; 4],
     page: Page,
@@ -1202,7 +1252,7 @@ impl PanelWindow {
                 let extra = if index == 1 {
                     0x0001 | 0x0004 | 0x0008 | 0x8000 | 0x4000 | 0x10000 // No redundant header.
                 } else if index == 0 {
-                    1 // Center the wordmark.
+                    0x000d // SS_OWNERDRAW; native accessible text is retained.
                 } else {
                     2 // Right-aligned Esc hint.
                 };
@@ -1291,9 +1341,7 @@ impl PanelWindow {
         // Fonts are replaced only after all controls stop referring to the old ones.
         unsafe {
             let fonts = [
-                ui_font("Consolas", 30, 600, dpi),
                 ui_font("Consolas", 13, 400, dpi),
-                ui_font("Segoe UI Emoji", 13, 400, dpi),
                 ui_font("Segoe UI Emoji", 20, 400, dpi),
             ];
             if fonts.iter().any(|font| font.is_null()) {
@@ -1305,19 +1353,14 @@ impl PanelWindow {
                 }
                 return Err(error);
             }
-            for (index, &child) in self.children.iter().enumerate() {
-                let font = fonts[match index {
-                    0 => 0,
-                    1 => 2,
-                    _ => 1,
-                }];
-                SendMessageW(child, 0x0030, font as usize, 1);
+            for &child in &self.children {
+                SendMessageW(child, 0x0030, fonts[0] as usize, 1);
             }
             for button in self.buttons {
-                SendMessageW(button, 0x0030, fonts[1] as usize, 1);
+                SendMessageW(button, 0x0030, fonts[0] as usize, 1);
             }
             if let Some(theme) = &self.theme {
-                theme.glyph_font.set(fonts[3]);
+                theme.glyph_font.set(fonts[1]);
             }
             for old in std::mem::replace(&mut self.fonts, fonts) {
                 if !old.is_null() {
@@ -1457,9 +1500,7 @@ impl PanelWindow {
             };
             let rect = match page {
                 Page::Shortcuts => centered_rect(self.area, size),
-                Page::Home => {
-                    popup_rect(self.area, (self.anchor.x, self.anchor.y), size, scale(10))
-                }
+                Page::Home => popup_rect(self.area, (self.anchor.x, self.anchor.y), size),
             }
             .ok_or("no work area for the panel")?;
             if SetWindowPos(
@@ -1777,7 +1818,7 @@ impl PanelWindow {
         }
         self.hwnd = null_mut();
         self.children = [null_mut(); 3];
-        self.fonts = [null_mut(); 4];
+        self.fonts = [null_mut(); 2];
         self.font_dpi = 0;
         self.buttons = [null_mut(); 4];
         self.previous = None;
@@ -2184,6 +2225,13 @@ mod tests {
                 0
             );
             panel.populate(Language::English, 96).unwrap();
+            for child in panel.children.into_iter().chain(panel.buttons) {
+                assert_eq!(
+                    SendMessageW(child, 0x0031, 0, 0) as Handle,
+                    panel.fonts[0],
+                    "all text controls must share the cached terminal font"
+                );
+            }
             for target in [panel.hwnd, panel.children[0], panel.children[2]] {
                 assert!(panel.drag_target(target));
             }
@@ -2235,12 +2283,7 @@ mod tests {
                 let expected = if page == Page::Shortcuts {
                     centered_rect(panel.area, size)
                 } else {
-                    popup_rect(
-                        panel.area,
-                        (panel.anchor.x, panel.anchor.y),
-                        size,
-                        10 * dpi / 96,
-                    )
+                    popup_rect(panel.area, (panel.anchor.x, panel.anchor.y), size)
                 }
                 .unwrap();
                 let mut actual = Rect::default();
@@ -2277,6 +2320,16 @@ mod tests {
                     );
                     // WM_PRINT without PRF_CHECKVISIBLE renders our hidden native controls.
                     SendMessageW(panel.hwnd, 0x0317, dc as usize, 0x001e);
+                    let mut heading = Rect::default();
+                    GetWindowRect(panel.children[0], &mut heading);
+                    let ink = (heading.top - actual.top..heading.bottom - actual.top)
+                        .flat_map(|y| {
+                            (heading.left - actual.left..heading.right - actual.left)
+                                .map(move |x| (x, y))
+                        })
+                        .filter(|&(x, y)| GetPixel(dc, x, y) == colors.text)
+                        .count();
+                    assert!(ink > 500, "{mode:?} block wordmark must render");
                     assert_eq!(
                         GetPixel(dc, 6, 6),
                         colors.background,
@@ -2373,7 +2426,6 @@ mod tests {
                         368 * GetDpiForWindow(panel.hwnd).max(96) as i32 / 96,
                         266 * GetDpiForWindow(panel.hwnd).max(96) as i32 / 96
                     ),
-                    10 * GetDpiForWindow(panel.hwnd).max(96) as i32 / 96
                 )
                 .unwrap(),
                 "Back must use a freshly sampled cursor instead of the stale anchor"
