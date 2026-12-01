@@ -1,0 +1,73 @@
+use std::{env, fs, path::PathBuf};
+
+fn word(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap())
+}
+
+fn dword(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+fn push_word(bytes: &mut Vec<u8>, value: u16) {
+    bytes.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_dword(bytes: &mut Vec<u8>, value: u32) {
+    bytes.extend_from_slice(&value.to_le_bytes());
+}
+
+/// Append one DWORD-aligned resource with ordinal type and name.
+fn resource(output: &mut Vec<u8>, kind: u16, name: u16, data: &[u8]) {
+    push_dword(output, data.len().try_into().expect("resource too large"));
+    push_dword(output, 32);
+    for value in [0xffff, kind, 0xffff, name] {
+        push_word(output, value);
+    }
+    push_dword(output, 0);
+    push_word(output, if kind == 0 { 0 } else { 0x1030 });
+    push_word(output, 0);
+    push_dword(output, 0);
+    push_dword(output, 0);
+    output.extend_from_slice(data);
+    while !output.len().is_multiple_of(4) {
+        output.push(0);
+    }
+}
+
+fn main() {
+    println!("cargo:rerun-if-changed=assets/organazio.ico");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    let icon = fs::read("assets/organazio.ico").expect("read application icon");
+    assert!(icon.len() >= 6, "truncated ICO header");
+    assert_eq!(word(&icon, 0), 0, "invalid ICO reserved field");
+    assert_eq!(word(&icon, 2), 1, "expected ICO, not cursor");
+    let count = word(&icon, 4);
+    assert!(count > 0, "empty ICO");
+    assert!(
+        icon.len() >= 6 + usize::from(count) * 16,
+        "truncated ICO directory"
+    );
+    let mut output = Vec::new();
+    resource(&mut output, 0, 0, &[]);
+    let mut group = vec![0, 0, 1, 0];
+    push_word(&mut group, count);
+    for index in 0..count {
+        let entry = 6 + usize::from(index) * 16;
+        let size = dword(&icon, entry + 8) as usize;
+        let start = dword(&icon, entry + 12) as usize;
+        let end = start.checked_add(size).expect("ICO offset overflow");
+        assert!(
+            start >= 6 + usize::from(count) * 16 && end <= icon.len(),
+            "ICO image out of bounds"
+        );
+        resource(&mut output, 3, index + 1, &icon[start..end]);
+        group.extend_from_slice(&icon[entry..entry + 12]);
+        push_word(&mut group, index + 1);
+    }
+    resource(&mut output, 14, 1, &group);
+    let path = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR")).join("organazio.res");
+    fs::write(&path, output).expect("write Windows icon resources");
+    println!("cargo:rustc-link-arg={}", path.display());
+}

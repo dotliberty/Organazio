@@ -1,9 +1,11 @@
 [package]
-name = "gridwm"
+name = "organazio"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Минималистичный тайлинг поверх нативных рабочих столов Windows"
+description = "A minimal native tiling manager for Windows virtual desktops"
+license = "MIT"
+repository = "https://github.com/dotliberty/Organazio"
 
 [profile.release]
 lto = true

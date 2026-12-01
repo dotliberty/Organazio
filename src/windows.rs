@@ -1,4 +1,4 @@
-//! Все FFI и небезопасные границы находятся здесь; COM живёт на потоке сообщений.
+//! All FFI and unsafe boundaries live here; COM stays on the message-loop thread.
 use crate::model::{grid, neighbor, reconcile, Direction, Rect};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::c_void;
@@ -196,23 +196,23 @@ impl DesktopManager {
             d: [0x8d, 0x04, 0xd8, 0x28, 0x79, 0xfb, 0x3f, 0x1b],
         };
         let mut pointer = null_mut();
-        // SAFETY: COM инициализирован; GUID соответствуют документированному интерфейсу.
+        // SAFETY: COM is initialized; the GUIDs identify the documented interface.
         let hr = unsafe { CoCreateInstance(&class, null_mut(), 1, &interface, &mut pointer) };
         if hr < 0 || pointer.is_null() {
-            return Err(format!("IVirtualDesktopManager недоступен: {hr:#x}"));
+            return Err(format!("IVirtualDesktopManager unavailable: {hr:#x}"));
         }
         Ok(Self(pointer))
     }
 
     fn contains(&self, hwnd: Hwnd) -> Option<bool> {
         let mut value = 0;
-        // SAFETY: интерфейс принадлежит текущему COM-потоку; выходной BOOL действителен.
+        // SAFETY: the interface belongs to this COM thread; the output BOOL is valid.
         let hr = unsafe { ((*(*self.0).vtable).contains)(self.0, hwnd, &mut value) };
         (hr >= 0).then_some(value != 0)
     }
 
     fn current(&self) -> Option<Guid> {
-        // SAFETY: получение HWND не передаёт владение.
+        // SAFETY: retrieving an HWND does not transfer ownership.
         let hwnd = unsafe { GetForegroundWindow() };
         if hwnd.is_null() || self.contains(hwnd) != Some(true) {
             return None;
@@ -222,7 +222,7 @@ impl DesktopManager {
 
     fn desktop(&self, hwnd: Hwnd) -> Option<Guid> {
         let mut id = Guid::default();
-        // SAFETY: корректные интерфейс и выходной GUID.
+        // SAFETY: valid interface pointer and writable output GUID.
         let hr = unsafe { ((*(*self.0).vtable).desktop)(self.0, hwnd, &mut id) };
         (hr >= 0 && id != Guid::default()).then_some(id)
     }
@@ -230,7 +230,7 @@ impl DesktopManager {
 
 impl Drop for DesktopManager {
     fn drop(&mut self) {
-        // SAFETY: освобождаем единственную принадлежащую нам ссылку до CoUninitialize.
+        // SAFETY: release our sole owned reference before CoUninitialize.
         unsafe { ((*(*self.0).vtable).release)(self.0) };
     }
 }
@@ -248,7 +248,7 @@ impl WindowId {
 
     fn live(self) -> bool {
         let mut pid = 0;
-        // SAFETY: Win32 проверяет дескриптор; PID пишется в локальную переменную.
+        // SAFETY: Win32 validates the handle and writes the PID into a local variable.
         unsafe {
             IsWindow(self.handle()) != 0
                 && GetWindowThreadProcessId(self.handle(), &mut pid) != 0
@@ -279,19 +279,19 @@ struct Enumeration<'a> {
 
 unsafe fn window_style(hwnd: Hwnd, index: i32) -> u32 {
     #[cfg(target_pointer_width = "64")]
-    // SAFETY: индекс — GWL_STYLE или GWL_EXSTYLE; не разыменовываем HWND.
+    // SAFETY: index is GWL_STYLE or GWL_EXSTYLE; the HWND is not dereferenced.
     unsafe {
         GetWindowLongPtrW(hwnd, index) as u32
     }
     #[cfg(target_pointer_width = "32")]
-    // SAFETY: на x86 используется соответствующая 32-битная функция.
+    // SAFETY: use the corresponding 32-bit function on x86.
     unsafe {
         GetWindowLongW(hwnd, index) as u32
     }
 }
 
 fn manageable(hwnd: Hwnd) -> bool {
-    // SAFETY: запросы допускают недействующий HWND и возвращают отказ.
+    // SAFETY: these queries accept invalid handles and report failure.
     unsafe {
         let style = window_style(hwnd, -16);
         let extended = window_style(hwnd, -20);
@@ -310,9 +310,9 @@ fn manageable(hwnd: Hwnd) -> bool {
 }
 
 unsafe extern "system" fn enumerate(hwnd: Hwnd, data: isize) -> i32 {
-    // SAFETY: EnumWindows синхронно передаёт исходный указатель на Enumeration.
+    // SAFETY: EnumWindows synchronously forwards the original Enumeration pointer.
     let context = unsafe { &mut *(data as *mut Enumeration<'_>) };
-    // SAFETY: все запросы Win32 допускают HWND, полученный от EnumWindows.
+    // SAFETY: these Win32 queries accept HWNDs supplied by EnumWindows.
     unsafe {
         if !manageable(hwnd) || IsZoomed(hwnd) != 0 {
             return 1;
@@ -332,7 +332,7 @@ unsafe extern "system" fn enumerate(hwnd: Hwnd, data: isize) -> i32 {
         }
         match context.desktops.desktop(hwnd) {
             Some(id) if id == context.desktop => {}
-            Some(_) => return 1, // В том числе закреплённые окна с чужим исходным GUID.
+            Some(_) => return 1, // Includes pinned windows with a different original GUID.
             None => {
                 context.failed = true;
                 return 0;
@@ -377,7 +377,7 @@ fn snapshot(desktops: &DesktopManager) -> Option<Snapshot> {
         windows: Vec::new(),
         failed: false,
     };
-    // SAFETY: context живёт до завершения синхронного EnumWindows.
+    // SAFETY: context outlives the synchronous EnumWindows call.
     let ok = unsafe { EnumWindows(enumerate, (&mut context as *mut Enumeration<'_>) as isize) };
     if ok == 0 || context.failed || desktops.current()? != desktop {
         return None;
@@ -418,7 +418,7 @@ impl State {
 
     fn refresh(&mut self, desktops: &DesktopManager) {
         if let Some(hwnd) = self.dragging {
-            // SAFETY: проверяем, существует ли окно начатого перетаскивания.
+            // SAFETY: check whether the window being dragged still exists.
             if unsafe { IsWindow(hwnd as Hwnd) } == 0 {
                 self.dragging = None;
             }
@@ -426,7 +426,7 @@ impl State {
         if self.paused || self.dragging.is_some() {
             return;
         }
-        // В простое не перечисляем окна: проверяем только GUID и рабочие области.
+        // At idle, check only the desktop GUID and work areas without enumeration.
         if !self.dirty {
             if let Some(applied) = &self.applied {
                 if desktops.current() == Some(applied.desktop)
@@ -453,7 +453,7 @@ impl State {
         }
         self.floating
             .retain(|&(hwnd, pid)| WindowId { hwnd, pid }.live());
-        // Чужие столы сохраняют порядок; мёртвые дескрипторы не копятся.
+        // Preserve other desktops' order without accumulating dead handles.
         self.orders.retain(|_, order| {
             order.retain(|id| id.live());
             !order.is_empty()
@@ -468,7 +468,7 @@ impl State {
                     .push(window.id);
             }
         }
-        // Удаляем устаревшие группы только текущего стола.
+        // Remove stale groups only on the current desktop.
         self.orders.retain(|&(desktop, monitor), _| {
             desktop != current.desktop || groups.contains_key(&monitor)
         });
@@ -500,11 +500,11 @@ impl State {
         if matches!(action, Action::TogglePause) {
             self.paused = !self.paused;
             eprintln!(
-                "GridWM: {}",
+                "Organazio: {}",
                 if self.paused {
-                    "пауза"
+                    "paused"
                 } else {
-                    "тайлинг включён"
+                    "tiling enabled"
                 }
             );
             self.dirty = true;
@@ -514,7 +514,7 @@ impl State {
         if self.paused || self.dragging.is_some() {
             return;
         }
-        // Команды не используют состояние, оставшееся от прошлого стола.
+        // Commands must not use a previous desktop's cached state.
         let Some(current) = snapshot(desktops) else {
             return;
         };
@@ -522,7 +522,7 @@ impl State {
             self.dirty = true;
             return;
         }
-        // SAFETY: HWND используется только для запросов Win32.
+        // SAFETY: the HWND is only passed to Win32 queries.
         let foreground = unsafe { GetForegroundWindow() };
         if !manageable(foreground)
             || desktops.contains(foreground) != Some(true)
@@ -532,7 +532,7 @@ impl State {
         }
         match action {
             Action::ToggleMaximize => {
-                // SAFETY: обычное текущее окно; операция не блокирует поток.
+                // SAFETY: an eligible foreground window; the operation is asynchronous.
                 unsafe {
                     ShowWindowAsync(foreground, if IsZoomed(foreground) != 0 { 9 } else { 3 });
                 }
@@ -540,7 +540,7 @@ impl State {
                 return;
             }
             Action::Minimize => {
-                // SAFETY: не трогаем чужие столы или shell; SW_MINIMIZE.
+                // SAFETY: exclude other desktops and shell windows; SW_MINIMIZE.
                 unsafe {
                     ShowWindowAsync(foreground, 6);
                 }
@@ -548,9 +548,9 @@ impl State {
                 return;
             }
             Action::Close => {
-                // SAFETY: штатный запрос; приложение может спросить о сохранении.
+                // SAFETY: normal close request; the application may prompt to save.
                 if unsafe { PostMessageW(foreground, 0x0010, 0, 0) } == 0 {
-                    eprintln!("GridWM: Windows отклонила запрос закрытия");
+                    eprintln!("Organazio: Windows rejected the close request");
                 }
                 return;
             }
@@ -587,9 +587,9 @@ impl State {
                 && desktops.contains(order[target].handle()) == Some(true)
                 && order[target].live()
             {
-                // SAFETY: живое окно текущего стола; отказ Windows не обходится.
+                // SAFETY: a live current-desktop window; Windows restrictions are respected.
                 if unsafe { SetForegroundWindow(order[target].handle()) } == 0 {
-                    eprintln!("GridWM: Windows отклонила смену фокуса");
+                    eprintln!("Organazio: Windows rejected the focus request");
                 }
             }
         } else {
@@ -603,7 +603,7 @@ fn position(id: WindowId, cell: Rect) -> bool {
     if !id.live() {
         return false;
     }
-    // SAFETY: запросы и перемещение проверенного HWND; стековые выходные RECT.
+    // SAFETY: validated HWND; output RECTs are valid stack variables.
     unsafe {
         if IsIconic(id.handle()) != 0 || IsZoomed(id.handle()) != 0 {
             return false;
@@ -623,7 +623,7 @@ fn position(id: WindowId, cell: Rect) -> bool {
         if visible == cell {
             return true;
         }
-        // DWM-границы исключают невидимую рамку, SetWindowPos её включает.
+        // DWM bounds exclude the invisible border; SetWindowPos includes it.
         let target = Rect {
             left: cell.left + outer.left - visible.left,
             top: cell.top + outer.top - visible.top,
@@ -649,7 +649,7 @@ fn monitor_area(monitor: isize) -> Option<Rect> {
         work: Rect::default(),
         flags: 0,
     };
-    // SAFETY: API проверяет HMONITOR; структура содержит правильный размер.
+    // SAFETY: the API validates HMONITOR; the structure carries its correct size.
     (unsafe { GetMonitorInfoW(monitor as Handle, &mut info) } != 0).then_some(info.work)
 }
 
@@ -668,7 +668,7 @@ unsafe extern "system" fn event_callback(
         _ => false,
     };
     if relevant && !hwnd.is_null() {
-        // SAFETY: очередь создана до регистрации hook; callback не меняет состояние.
+        // SAFETY: the queue exists before hook registration; the callback only posts events.
         unsafe {
             PostThreadMessageW(
                 THREAD.load(Ordering::Relaxed),
@@ -691,7 +691,7 @@ struct Resources {
 
 impl Drop for Resources {
     fn drop(&mut self) {
-        // SAFETY: все перечисленные ресурсы получены этим потоком; нулевые пропущены.
+        // SAFETY: this thread acquired these resources; null resources are skipped.
         unsafe {
             if self.timer != 0 {
                 KillTimer(null_mut(), self.timer);
@@ -719,66 +719,66 @@ fn last_error(context: &str) -> String {
 
 pub fn run() -> Result<(), String> {
     let mut resources = Resources::default();
-    let mutex_name: Vec<u16> = "Local\\GridWM.SingleInstance"
+    let mutex_name: Vec<u16> = "Local\\Organazio.SingleInstance"
         .encode_utf16()
         .chain(Some(0))
         .collect();
-    // SAFETY: нуль-терминированное имя; нет передачи владения указателем.
+    // SAFETY: the name is null-terminated; pointer ownership is not transferred.
     resources.mutex = unsafe { CreateMutexW(null(), 0, mutex_name.as_ptr()) };
     if resources.mutex.is_null() {
-        return Err(last_error("не удалось создать mutex"));
+        return Err(last_error("could not create the single-instance mutex"));
     }
-    // SAFETY: читаем ошибку непосредственно после CreateMutexW.
+    // SAFETY: read the error immediately after CreateMutexW.
     if unsafe { GetLastError() } == 183 {
-        return Err("GridWM уже запущен".into());
+        return Err("Organazio is already running".into());
     }
-    // SAFETY: вызывается один раз до работы с окнами; PER_MONITOR_AWARE_V2.
+    // SAFETY: called once before window operations; PER_MONITOR_AWARE_V2.
     if unsafe { SetProcessDpiAwarenessContext(-4isize as Handle) } == 0 {
-        return Err(last_error("не удалось включить per-monitor DPI awareness"));
+        return Err(last_error("could not enable per-monitor DPI awareness"));
     }
-    // SAFETY: COM STA инициализируется и освобождается на одном потоке.
+    // SAFETY: COM STA is initialized and released on the same thread.
     unsafe {
         let hr = CoInitializeEx(null(), 2); // STA
         if hr < 0 {
-            return Err(format!("не удалось инициализировать COM: {hr:#x}"));
+            return Err(format!("could not initialize COM: {hr:#x}"));
         }
         resources.com = true;
     }
-    // Объявлен после resources: интерфейс освобождается до COM.
+    // Declared after resources so the interface is released before COM teardown.
     let desktops = DesktopManager::new()?;
-    // SAFETY: Msg — POD Win32; PeekMessage создаёт очередь текущего потока.
+    // SAFETY: Msg is a Win32 POD; PeekMessage creates this thread's message queue.
     let mut msg: Msg = unsafe { std::mem::zeroed() };
     unsafe {
         PeekMessageW(&mut msg, null_mut(), 0, 0, 0);
         THREAD.store(GetCurrentThreadId(), Ordering::Relaxed);
     }
     for (id, &(modifiers, key, _)) in BINDINGS.iter().enumerate() {
-        // SAFETY: thread hotkey, уникальный id; регистрация проверяется.
+        // SAFETY: thread hotkey with a unique ID; registration is checked.
         if unsafe { RegisterHotKey(null_mut(), id as i32, modifiers | 0x4000, key) } == 0 {
-            return Err(last_error(&format!("занята горячая клавиша №{id}")));
+            return Err(last_error(&format!("could not register hotkey #{id}")));
         }
         resources.hotkeys.push(id as i32);
     }
     for (min, max) in [(3, 3), (0x000a, 0x0017), (0x8000, 0x800b)] {
-        // SAFETY: callback имеет WinEvent ABI, живёт весь процесс; OUTOFCONTEXT.
+        // SAFETY: callback uses the WinEvent ABI and lives for the process; OUTOFCONTEXT.
         let hook = unsafe { SetWinEventHook(min, max, null_mut(), event_callback, 0, 0, 0) };
         if hook.is_null() {
-            return Err(last_error("не удалось подписаться на события окон"));
+            return Err(last_error("could not subscribe to window events"));
         }
         resources.hooks.push(hook);
     }
-    // SAFETY: потоковый таймер; события обрабатываются ниже.
+    // SAFETY: thread timer; its messages are handled below.
     resources.timer = unsafe { SetTimer(null_mut(), 0, 250, null()) };
     if resources.timer == 0 {
-        return Err(last_error("не удалось создать таймер"));
+        return Err(last_error("could not create the timer"));
     }
-    eprintln!("GridWM: запущен. Alt+Shift+P — пауза, Alt+Shift+E — выход.");
+    eprintln!("Organazio: running. Alt+Shift+P to pause, Alt+Shift+E to exit.");
     let mut state = State::new();
     loop {
-        // SAFETY: msg — действующая выходная структура, HWND-фильтра нет.
+        // SAFETY: msg is a valid output structure; no HWND filter is applied.
         let result = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
         if result == -1 {
-            return Err(last_error("ошибка очереди сообщений"));
+            return Err(last_error("message queue failed"));
         }
         if result == 0 {
             break;
@@ -808,14 +808,14 @@ pub fn run() -> Result<(), String> {
                     }
                     _ => {}
                 }
-                // Фокус часто меняется из-за самого менеджера; он не требует раскладки.
+                // Focus may change due to our own commands; it needs no new layout.
                 if msg.wparam != 3 {
                     state.dirty = true;
                 }
             }
             WM_TIMER if msg.wparam == resources.timer => state.refresh(&desktops),
             _ => {
-                // SAFETY: стандартная диспетчеризация, в том числе внутренних COM-сообщений.
+                // SAFETY: standard dispatch, including internal COM messages.
                 unsafe {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);

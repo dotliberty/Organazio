@@ -34,7 +34,7 @@ pub enum Direction {
     Right,
 }
 
-/// Строки одинаковой высоты; неполная последняя строка занимает всю ширину.
+/// Equal-height rows; an incomplete last row fills the available width.
 pub fn grid(area: Rect, count: usize, gap: i32) -> Vec<Rect> {
     if count == 0 || area.width() <= 0 || area.height() <= 0 {
         return Vec::new();
@@ -44,7 +44,7 @@ pub fn grid(area: Rect, count: usize, gap: i32) -> Vec<Rect> {
         cols += 1;
     }
     let rows = count.div_ceil(cols);
-    // При невозможной плотности не создаём нулевые или отрицательные окна.
+    // Reject impossible density rather than creating zero-sized or negative windows.
     if cols > area.width() as usize || rows > area.height() as usize {
         return Vec::new();
     }

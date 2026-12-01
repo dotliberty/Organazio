@@ -1,82 +1,89 @@
-# GridWM
+<p align="center">
+  <img src="assets/organazio.png" width="240" alt="Organazio: a little dragon climbing out of a window grid">
+</p>
 
-Минималистичный тайлинг для Windows 11 на Rust. Один процесс, ноль сторонних Rust-зависимостей, без Tauri, вебвью и собственного интерфейса. Работает поверх настоящих рабочих столов Windows, а не заменяет их скрытием окон.
+<h1 align="center">Organazio</h1>
+<p align="center">A small native Windows tiling manager. Real Windows desktops. No webview.</p>
 
-**Статус: экспериментальный прототип. Не устанавливать в автозапуск до ручной проверки.** Совместимость с API проверяется сборкой; корректность переключения столов требует отдельных испытаний на реальных окнах.
+**Experimental v0.1.0.** Written in Rust using Win32, DWM, and the documented `IVirtualDesktopManager` API. One process, no GUI framework, no third-party Rust dependencies, no custom compositor, and no replacement desktop system.
 
-## Сборка и запуск
+Organazio arranges eligible windows into an even grid on each monitor of the current native Windows virtual desktop. It provides GlazeWM-style directional controls without hiding windows to imitate workspaces.
 
-Нужны Rust stable (MSVC) и Visual Studio Build Tools с компонентами C++ и Windows SDK.
+## Download and run
 
-```powershell
-cargo test
-cargo clippy --all-targets -- -D warnings
-cargo build --release
-.\target\release\gridwm.exe
-```
+Download the Windows x64 ZIP from [Releases](https://github.com/dotliberty/Organazio/releases), extract it, and run `organazio.exe`. Windows 11 x64 is the intended platform.
 
-Процесс сразу начинает раскладывать подходящие окна активного рабочего стола. Не запускай вместе с GlazeWM, Komorebi или другим менеджером раскладки. При конфликте горячих клавиш запуск прекращается с ошибкой. Обычный запуск — без администратора; окна повышенных процессов могут не подчиняться.
+**It starts moving eligible windows immediately. Save your work first. Do not run it alongside GlazeWM, Komorebi, or another tiling manager.** Administrator privileges are not required; elevated application windows may reject operations.
 
-### Автозапуск
+The executable is unsigned. Windows may show a SmartScreen warning. Do not disable system protections; inspect the source or build it yourself if you do not trust a download.
 
-Для запуска при входе в Windows используется обычный ярлык `GridWM.lnk` в пользовательской папке «Автозагрузка» (`Win+R` → `shell:startup`). Ярлык указывает на `target\release\gridwm.exe` этой рабочей копии. Сам менеджер не меняет настройки автозапуска.
+**Pause: Alt+Shift+P. Exit: Alt+Shift+E.** A console window is currently expected; removing it while preserving diagnostics is on the roadmap.
 
-Не перемещай проект и не выполняй `cargo clean`, пока ярлык указывает на сборку в `target`: иначе автозапуск перестанет работать. Для отключения удали только `GridWM.lnk` из «Автозагрузки»; уже запущенный менеджер завершается через Alt+Shift+E. Консольное окно пока ожидаемо; его удаление отложено в `DESIGN.md`.
+## Keyboard shortcuts
 
-## Управление
-
-| Клавиши | Действие |
+| Shortcut | Action |
 |---|---|
-| Alt+H/J/K/L или Alt+стрелки | Фокус влево / вниз / вверх / вправо |
-| Alt+Shift+H/J/K/L или Alt+Shift+стрелки | Обмен местами в том же направлении |
-| Alt+Shift+Space | Переключение тайлинг / плавающее окно |
-| Alt+T | Вернуть плавающее окно в сетку |
-| Alt+F | Максимизация / восстановление текущего окна |
-| Alt+M | Свернуть текущее окно |
-| Alt+Shift+P | Пауза / продолжение автоматической раскладки |
-| Alt+Shift+Q | Штатный запрос закрытия окна |
-| Alt+Shift+E | Завершение менеджера |
-| Win+Ctrl+Left/Right | Штатное переключение рабочих столов Windows |
-| Win+Tab | Штатное управление столами и перенос окон |
+| Alt+H/J/K/L or Alt+arrow keys | Focus left / down / up / right |
+| Alt+Shift+H/J/K/L or Alt+Shift+arrow keys | Swap windows in that direction |
+| Alt+Shift+Space | Toggle floating / tiled |
+| Alt+T | Return a floating window to the grid |
+| Alt+F | Toggle native maximization |
+| Alt+M | Minimize the focused window |
+| Alt+Shift+P | Pause / resume management |
+| Alt+Shift+Q | Ask the focused application to close its window |
+| Alt+Shift+E | Exit Organazio |
+| Win+Ctrl+Left/Right | Switch native Windows desktops |
+| Win+Tab | Manage native desktops and move windows |
 
-Горячие клавиши сверены с [типовой конфигурацией GlazeWM](https://github.com/glzr-io/glazewm/blob/main/resources/assets/sample-config.yaml), но это не совместимый клон его конфигурации: Alt+F использует нативную максимизацию вместо fullscreen. Alt может конфликтовать с командами приложений. Конфигурация клавиш пока задаётся единой таблицей `BINDINGS` в `src/windows.rs`.
+Bindings are based on the [GlazeWM sample configuration](https://github.com/glzr-io/glazewm/blob/main/resources/assets/sample-config.yaml), but Organazio is not a compatible reimplementation. Alt+F uses native maximization, not fullscreen. Shortcuts are defined in the single `BINDINGS` table in `src/windows.rs`. A registration conflict aborts startup and releases acquired resources.
 
-## Поведение
+## Behavior
 
-- Равномерная сетка для каждого монитора по его рабочей области; неполный последний ряд заполняет ширину.
-- Порядок окон хранится отдельно для GUID стола и монитора, пока процесс запущен.
-- Не затрагиваются свёрнутые, максимизированные, cloaked, служебные окна, owned-диалоги и окна без изменяемой рамки.
-- Авто-раскладка не активирует окна и не меняет Z-order; невидимая рамка Windows учитывается через DWM.
-- Два стабильных снимка перед раскладкой. При недоступном COM или неопределённом текущем столе перемещения прекращаются.
-- Таймер 250 мс, без busy-loop. В простое запрашиваются GUID стола и рабочие области мониторов; перечисление окон запускается после событий и изменения стола/монитора.
-- Пауза ничего не скрывает. При завершении окна остаются на своих последних местах; для выхода также можно закрыть консоль или завершить процесс.
+- Each monitor uses its own work area, excluding the taskbar. An incomplete final row fills the available width.
+- Window order is kept in memory per desktop GUID and monitor, not by desktop number.
+- Minimized, maximized, cloaked, owned, tool, no-activate, and non-resizable windows are excluded from automatic tiling.
+- Automatic layout does not activate windows or change Z-order. DWM frame bounds account for invisible resize borders.
+- Two matching snapshots precede layout. Desktop membership is checked again before each move. COM errors or ambiguous desktop identity suspend movement rather than guessing.
+- A 250 ms message-loop timer detects desktop and work-area changes. At idle, it checks desktop identity and monitor work areas without enumerating all windows. There is no busy-loop or async runtime.
+- Floating state follows HWND+PID while the process runs. Destroy events remove stale entries before handle reuse. Closing or minimizing a window removes it from the active grid.
+- Dragging temporarily suspends layout. Pause leaves windows visible. Exit leaves all windows at their last positions.
+- A named mutex prevents a second Organazio instance. Do not run the old GridWM prototype alongside it.
 
-## Ограничения
+## Native desktop limitations
 
-Это ещё не проверенная замена GlazeWM. Недокументированные интерфейсы Explorer намеренно не используются. Определение текущего GUID опирается на foreground-окно: при фокусе на системном интерфейсе, закреплённом окне или во время анимации раскладка может откладываться. Окно с GUID, не совпадающим с определённым текущим столом, не раскладывается.
+**Stable virtual-desktop switching is the goal, not yet a verified guarantee.** The documented Windows API provides no atomic "check desktop and move window" transaction. Snapshot stabilization and repeated checks reduce races but do not prove their absence during rapid switching.
 
-Документированный API Windows не даёт атомарного перемещения с проверкой стола. Повторные проверки и стабилизация уменьшают гонки, но не являются доказательством отсутствия проблем при быстрых переключениях. Закрепление на всех столах, перезапуск Explorer, приложения с ограничениями минимального размера и mixed-DPI требуют ручной проверки. Плавающий режим запоминается для HWND+PID до закрытия окна, в том числе при переносе между столами.
+Current desktop identity is derived from the foreground window. System UI, transition animations, and windows pinned across all desktops may postpone layout. Windows whose own GUID differs from the inferred current desktop are excluded. There is no reliable documented API here for detecting pinned state.
 
-Нет сохранения порядка после перезапуска, resizing пропорций сетки, правил исключения приложений, переноса между мониторами через клавиатуру или управления столами собственными командами. Изменяемые окна диалогового типа без owner могут попадать в сетку.
+Pinned windows, Explorer restarts, mixed-DPI monitors, monitor disconnection, application minimum sizes, and elevated windows still need systematic manual testing. A successful process launch is not a completed compatibility test. CPU and memory consumption have not been benchmarked.
 
-## Проверки
+There is no persisted layout, configurable application exclusion list, manual grid proportions, resize mode, keyboard monitor transfer, IPC, configuration UI, custom desktop shortcuts, or full GlazeWM command compatibility. Resizable unowned dialogs may enter the grid. A broken COM connection may require restarting Organazio.
+
+## Startup
+
+Organazio never installs itself automatically. To launch it after signing in, use `Win+R` → `shell:startup` and create an `Organazio.lnk` shortcut to the extracted executable. This runs as the current user, not as a service.
+
+Keep the executable at the shortcut's target location. A developer shortcut pointing into `target\release` stops working after `cargo clean` or moving the project. To disable startup, remove only `Organazio.lnk`; use Alt+Shift+E to stop the running instance.
+
+## Build
+
+### MSVC
+
+Install Rust stable for MSVC and Visual Studio Build Tools with C++ tools and the Windows SDK.
 
 ```powershell
 cargo fmt --check
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo build --release
+.\target\release\organazio.exe
 ```
 
-Unit-тесты проверяют геометрию, отсутствие пересечений, отрицательные координаты монитора, тесную область, поиск соседа и сохранение порядка. Они не проверяют Win32 и переключение столов.
+### GNU without MSVC
 
-Ручной приёмочный сценарий: открыть окна на двух столах и двух мониторах; проверить быстрые переключения, перенос между столами, сворачивание/восстановление, плавающие и закреплённые окна, смену DPI, переподключение монитора, Explorer, паузу и выход. Перед испытанием сохранить работу. Потребление памяти и CPU пока не измерено.
+The GNU Rust toolchain may lack the DWM import library, and its GCC linker may fail on Unicode paths. The following commands use Rust's bundled LLVM linker and generate an import library for the real system `dwmapi.dll`. They do not generate or replace a DLL.
 
-Проверено 01.12.2026: Rust 1.100.1 GNU, форматирование, Clippy без предупреждений, 7/7 тестов, release-сборка. Дополнительные тесты проверяют уникальность клавиш, наличие паузы/выхода и размеры FFI-структур. После этого по отдельной просьбе выполнен запуск для ручного испытания; успешный старт процесса не подтверждает корректность переключения столов.
-
-### Сборка GNU без MSVC
-
-GNU-комплект Rust может не содержать импортную библиотеку DWM, а его GCC-линкер может ошибаться на кириллице в пути. Следующие команды из корня проекта используют комплектный LLVM-линкер и генерируют только таблицу импорта настоящей системной `dwmapi.dll`. DLL не создаётся и не подменяется. Требуется установленный toolchain `stable-x86_64-pc-windows-gnu`; для изолированной установки предварительно задать `RUSTUP_HOME`, `CARGO_HOME` и использовать полный путь к cargo/rustup.
+Install `stable-x86_64-pc-windows-gnu` first. For an isolated installation, set `RUSTUP_HOME` and `CARGO_HOME` and invoke cargo/rustup using their full paths.
 
 ```powershell
 $sysroot = (& rustup run stable-x86_64-pc-windows-gnu rustc --print sysroot)
@@ -93,8 +100,70 @@ cargo +stable-x86_64-pc-windows-gnu test
 cargo +stable-x86_64-pc-windows-gnu build --release
 ```
 
-Флаги действуют только в текущем PowerShell. Команда `Remove-Item Env:CARGO_ENCODED_RUSTFLAGS` возвращает обычную конфигурацию сборки.
+Flags apply only to the current shell. Use `Remove-Item Env:CARGO_ENCODED_RUSTFLAGS` to restore the normal build configuration.
 
-## Разработка
+## Design and source layout
 
-Описание, структура и контракты: [`DESIGN.md`](DESIGN.md). Проект ведётся в локальном Git; публикация и лицензия пока не выбраны. Чужой исходный код не копировался.
+```text
+Organazio/
+  README.md               public documentation, design, roadmap, artwork prompt
+  LICENSE                 MIT license
+  Cargo.toml / Cargo.lock single dependency-free Rust package
+  build.rs                embed the application icon as a Windows resource
+  assets/
+    organazio.svg         original editable vector mascot
+    organazio.png         README artwork
+    organazio.ico         multi-resolution Windows icon
+  src/
+    main.rs               entry point
+    model.rs              pure geometry, window ordering, unit tests
+    windows.rs            Win32/COM, events, hotkeys, state, layout application
+```
+
+The implementation stays in one package. No plugin engine or unnecessary abstraction layers. Tests live next to their code. The optional local `AGENTS.md` is ignored and not part of the published documentation.
+
+### Contracts and reuse
+
+- `grid(area, count, gap) -> Vec<Rect>` is deterministic, platform-independent integer geometry. It clamps gaps and rejects impossible density rather than returning invalid windows. All layout operations share it.
+- `neighbor(rects, index, direction) -> Option<usize>` selects a directional neighbor by center distance with a cross-axis penalty. Both focus and swapping share this function.
+- `reconcile(order, observed)` preserves the relative order of surviving windows, appends new ones, and drops absent ones. It is called independently for each desktop/monitor pair.
+- `DesktopManager::new/current/contains/desktop` wraps the documented COM interface on the message-loop thread. Unknown membership is never interpreted as permission to move a window.
+- `manageable` centralizes ordinary-window eligibility for enumeration and commands. Maximized windows remain eligible for explicit restoration but not automatic tiling.
+- `snapshot` collects eligible visible windows on one inferred desktop, their identities, monitors, and work areas. COM/DWM errors or a changed desktop invalidate the snapshot.
+- `refresh` waits for two matching snapshots, updates only the current desktop's groups, builds the grid, and rechecks membership before applying positions. Other desktop orders survive switching.
+- `command(Action)` uses the shared grid and neighbor functions. Close sends asynchronous `WM_CLOSE`, never forcibly terminates an application. Pause and exit remain independent of current-window eligibility.
+- `monitor_area` checks work areas at idle without global enumeration.
+- `run` owns COM, hooks, hotkeys, the timer, and message dispatch on one thread. WinEvent callbacks only post events; they do not mutate layout state.
+- `build.rs` reads the checked-in ICO, validates its directory and bounds, packages its images and group directory into a standard Windows `.res`, and passes it to the linker. The build remains dependency-free and does not need a resource compiler. The resource uses the same artwork as the README.
+
+### Safety review
+
+No undocumented Explorer COM vtables, fake desktop hiding, automatic focus stealing during layout, hidden autostart installation, or global layout across all desktops. Desktop state uses GUIDs, not mutable ordinal numbers. Reused HWNDs with changed PIDs do not inherit floating state. Resource cleanup releases hooks, hotkeys, timers, COM references, and the single-instance mutex. DPI-awareness setup failure aborts startup rather than mixing virtualized and physical coordinates.
+
+### Verification
+
+The initial prototype passed formatting, Clippy with `-D warnings`, and seven unit tests on Rust 1.100.1, `x86_64-pc-windows-gnu`. Tests cover grid bounds and overlap, negative monitor coordinates, tiny work areas, incomplete rows, directional neighbors, ordering, unique bindings, emergency controls, and FFI structure sizes. They do not validate real desktop transitions.
+
+The process was subsequently launched for interactive testing. No complete results for desktop-switch correctness, DPI, Explorer restarts, UAC, or resource consumption have been recorded.
+
+The branded Organazio release build also passed formatting, all seven tests, and warning-free Clippy. Its executable icon was extracted and inspected, and its PE imports were checked to contain only Windows system libraries. The renamed process was started successfully and the local startup shortcut was migrated. None of these checks substitute for the desktop-switch compatibility matrix.
+
+Before calling a release stable, test two desktops and two monitors, rapid switching, moving windows between desktops, minimize/restore, floating and pinned windows, DPI changes, monitor reconnection, Explorer restart, pause, and exit. Save work before testing.
+
+## Roadmap
+
+- Remove the console in release builds using the Windows subsystem, while retaining bounded file diagnostics and a visible startup-error path. Deferred at the user's request; not part of v0.1.0.
+- Complete and record the native desktop compatibility matrix and idle CPU/memory measurements.
+- Consider configurable exclusions and bindings only after the desktop behavior is reliable.
+
+## Artwork
+
+The mascot is an original vector drawing of a little anime-inspired dragon emerging from a tiled window grid. SVG is the editable source; PNG and ICO are derived assets. The image generation service was unavailable during preparation, so no successful AI-generated image is claimed.
+
+Prompt for a future, more detailed anime illustration:
+
+> Create an original polished app icon for Organazio, a minimalist native Windows tiling window manager. Square composition, centered compact emblem. A cute confident anime baby dragon with teal emerald scales, short ivory horns, expressive amber eyes, tiny paws, head and paws popping out through a 2-by-2 grid of four rounded desktop-window tiles. The dragon's head dominates the upper middle; front paws visibly grip the top edge of the lower tiles; the grid remains instantly recognizable. Clean bold dark-navy outlines, restrained cel shading, crisp vector-like shapes, premium anime mascot design, adorable but not childish. Teal, amber, ivory, and deep navy palette. Transparent background, generous safe margins, no text, letters, watermark, existing characters, busy background, or tiny details. One finished icon, not a mockup or icon sheet. Strong silhouette at 32 pixels, beautiful at 256 pixels.
+
+## License
+
+[MIT](LICENSE). Copyright © 2026 dotliberty. This project is independent of GlazeWM and is not affiliated with it.

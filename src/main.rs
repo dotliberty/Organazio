@@ -7,9 +7,9 @@ mod windows;
 fn main() {
     #[cfg(windows)]
     if let Err(error) = windows::run() {
-        eprintln!("GridWM: {error}");
+        eprintln!("Organazio: {error}");
         std::process::exit(1);
     }
     #[cfg(not(windows))]
-    eprintln!("GridWM управляет окнами только на Windows.");
+    eprintln!("Organazio only manages windows on Windows.");
 }
