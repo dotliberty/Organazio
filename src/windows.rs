@@ -1636,6 +1636,10 @@ fn dispatch_action(
     Ok(false)
 }
 
+fn panel_keyboard_message(message: u32) -> bool {
+    (0x0100..=0x0109).contains(&message)
+}
+
 unsafe extern "system" fn event_callback(
     _hook: Handle,
     event: u32,
@@ -1774,7 +1778,10 @@ pub fn run() -> Result<(), String> {
             continue;
         }
         // SAFETY: native dialog navigation is limited to this visible panel's children.
-        if panel.owns(&msg) && unsafe { IsDialogMessageW(panel.hwnd, &mut msg) } != 0 {
+        if panel_keyboard_message(msg.message)
+            && panel.owns(&msg)
+            && unsafe { IsDialogMessageW(panel.hwnd, &mut msg) } != 0
+        {
             continue;
         }
         match msg.message {
@@ -1848,6 +1855,24 @@ pub fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dialog_navigation_must_not_consume_application_commands() {
+        for key_message in 0x0100..=0x0109 {
+            assert!(panel_keyboard_message(key_message));
+        }
+        for message in [
+            WM_PANEL_COMMAND,
+            WM_APPEARANCE,
+            WM_WAKE,
+            WM_TIMER,
+            WM_HOTKEY,
+            0x0111,
+            0x0201,
+        ] {
+            assert!(!panel_keyboard_message(message));
+        }
+    }
 
     #[link(name = "user32")]
     extern "system" {
