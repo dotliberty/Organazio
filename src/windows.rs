@@ -25,9 +25,9 @@ const WM_APPEARANCE: u32 = 0x8002;
 const WM_PANEL_COMMAND: u32 = 0x8003;
 const WM_PANEL_LAYOUT: u32 = 0x8004;
 const MENU_ID: usize = 100;
-const EXIT_ID: usize = MENU_ID + 2;
 const BACK_ID: usize = MENU_ID + MENU_ACTIONS.len();
-const HOME_SIZE: (i32, i32) = (368, 132);
+const DISMISS_ID: usize = BACK_ID + 1;
+const HOME_SIZE: (i32, i32) = (368, 170);
 const GAP: i32 = 6;
 static THREAD: AtomicU32 = AtomicU32::new(0);
 
@@ -579,9 +579,31 @@ struct ResizeSession {
     area: Rect,
     order: Vec<WindowId>,
     before: Rect,
+    initial: GridLayout,
+    preview: Vec<Rect>,
 }
 
 impl ResizeSession {
+    fn layout_at(&self, after: Rect) -> GridLayout {
+        let mut layout = self.initial.clone();
+        if let Some(index) = self.order.iter().position(|&id| id == self.id) {
+            layout.resize(self.area, index, self.before, after, GAP);
+        }
+        layout
+    }
+
+    fn neighbor_updates(&self, cells: &[Rect]) -> Vec<(WindowId, Rect)> {
+        self.order
+            .iter()
+            .zip(cells)
+            .enumerate()
+            .filter(|(index, (id, cell))| {
+                **id != self.id && self.preview.get(*index) != Some(*cell)
+            })
+            .map(|(_, (&id, &cell))| (id, cell))
+            .collect()
+    }
+
     fn matches(&self, current: &Snapshot, group: &Group) -> bool {
         self.snapshot == *current
             && self.order == group.order
@@ -620,16 +642,20 @@ impl State {
         self.floating.contains(&(id.hwnd, id.pid))
     }
 
+    fn can_begin_resize(&self, current: &Snapshot) -> bool {
+        !self.paused && self.applied.as_ref() == Some(current)
+    }
+
     fn begin_interaction(&mut self, hwnd: isize, desktops: &DesktopManager) {
         self.dragging = Some(hwnd);
         self.resize = None;
-        if self.paused || self.dirty {
+        if self.paused {
             return;
         }
         let Some(current) = snapshot(desktops) else {
             return;
         };
-        if self.applied.as_ref() != Some(&current) || self.pending.as_ref() != Some(&current) {
+        if !self.can_begin_resize(&current) {
             return;
         }
         let Some(window) = current.windows.iter().find(|w| w.id.hwnd == hwnd) else {
@@ -644,30 +670,18 @@ impl State {
         let Some(index) = group.order.iter().position(|&id| id == window.id) else {
             return;
         };
-        let Some(before) = visible_bounds(window.id) else {
-            return;
-        };
         let cells = group.layout.cells(window.area, GAP);
-        let Some(&expected) = cells.get(index) else {
+        let Some(&before) = cells.get(index) else {
             return;
         };
-        if [
-            before.left - expected.left,
-            before.top - expected.top,
-            before.right - expected.right,
-            before.bottom - expected.bottom,
-        ]
-        .iter()
-        .any(|difference| difference.abs() > 2)
-        {
-            return; // Do not learn from a window that rejected the previous layout.
-        }
         self.resize = Some(ResizeSession {
             id: window.id,
             monitor: window.monitor,
             area: window.area,
             order: group.order.clone(),
             before,
+            initial: group.layout.clone(),
+            preview: cells,
             snapshot: current,
         });
     }
@@ -696,12 +710,44 @@ impl State {
         let Some(after) = visible_bounds(candidate.id) else {
             return;
         };
-        let Some(index) = group.order.iter().position(|&id| id == candidate.id) else {
+        group.layout = candidate.layout_at(after);
+    }
+
+    fn update_resize(&mut self, desktops: &DesktopManager) {
+        let Some(mut candidate) = self.resize.take() else {
             return;
         };
-        group
-            .layout
-            .resize(candidate.area, index, candidate.before, after, GAP);
+        if self.paused || !candidate.id.live() || self.is_floating(candidate.id) {
+            return;
+        }
+        let Some(current) = snapshot(desktops) else {
+            return;
+        };
+        let Some(group) = self.groups.get(&(current.desktop, candidate.monitor)) else {
+            return;
+        };
+        if !candidate.matches(&current, group) {
+            return;
+        }
+        let Some(after) = visible_bounds(candidate.id) else {
+            return;
+        };
+        let cells = candidate.layout_at(after).cells(candidate.area, GAP);
+        if cells.len() != candidate.order.len() {
+            return;
+        }
+        for (id, cell) in candidate.neighbor_updates(&cells) {
+            if !id.live()
+                || desktops.current() != Some(current.desktop)
+                || desktops.contains(id.handle()) != Some(true)
+                || !position(id, cell)
+            {
+                self.dirty = true;
+                return;
+            }
+        }
+        candidate.preview = cells;
+        self.resize = Some(candidate);
     }
 
     fn refresh(&mut self, desktops: &DesktopManager) {
@@ -719,6 +765,9 @@ impl State {
             }
         }
         if self.paused || self.dragging.is_some() {
+            if self.dragging.is_some() {
+                self.update_resize(desktops);
+            }
             return;
         }
         // At idle, check only the desktop GUID and work areas without enumeration.
@@ -1140,8 +1189,8 @@ unsafe fn draw_tile(item: &DrawItem, theme: &PanelTheme) {
         let colors = theme.colors.get();
         let active = item.state & (1 | 0x10 | 0x40) != 0;
         let back = item.control_id as usize == BACK_ID;
-        let exit = item.control_id as usize == EXIT_ID;
-        let corner = back || exit;
+        let dismiss = item.control_id as usize == DISMISS_ID;
+        let corner = back || dismiss;
         FillRect(
             item.dc,
             &item.rect,
@@ -1170,7 +1219,7 @@ unsafe fn draw_tile(item: &DrawItem, theme: &PanelTheme) {
         }
         let mut text = [0u16; 64];
         let length = if corner {
-            text[0] = if exit { '×' } else { '←' } as u16;
+            text[0] = if dismiss { '×' } else { '←' } as u16;
             1
         } else {
             GetWindowTextW(item.hwnd, text.as_mut_ptr(), text.len() as i32)
@@ -1304,7 +1353,7 @@ struct PanelWindow {
     children: [Hwnd; 3], // Heading, report list, dismissal hint.
     fonts: [Handle; 2],
     font_dpi: u32,
-    buttons: [Hwnd; 4],
+    buttons: [Hwnd; 5],
     page: Page,
     anchor: Point,
     area: Rect,
@@ -1645,6 +1694,10 @@ impl PanelWindow {
                 self.buttons[3],
                 wide(language.text("Back", "Назад")).as_ptr(),
             );
+            SetWindowTextW(
+                self.buttons[4],
+                wide(language.text("Close panel", "Закрыть панель")).as_ptr(),
+            );
         }
     }
 
@@ -1699,23 +1752,23 @@ impl PanelWindow {
                     left: scale(6),
                     top: scale(66),
                     right: client.right - scale(6),
-                    bottom: scale(104).min(client.bottom - scale(26)),
+                    bottom: scale(142).min(client.bottom - scale(26)),
                 },
-                2,
+                MENU_ACTIONS.len(),
                 scale(1),
             );
-            if tiles.len() != 2 {
+            if tiles.len() != MENU_ACTIONS.len() {
                 return Err("work area is too small for menu tiles".into());
             }
             MoveWindow(
-                self.buttons[2],
+                self.buttons[4],
                 client.right - scale(32),
                 scale(8),
                 scale(24),
                 scale(24),
                 1,
             );
-            ShowWindow(self.buttons[2], 8);
+            ShowWindow(self.buttons[4], 8);
             for (index, rect) in tiles.iter().enumerate() {
                 MoveWindow(
                     self.buttons[index],
@@ -1994,7 +2047,7 @@ impl PanelWindow {
         self.children = [null_mut(); 3];
         self.fonts = [null_mut(); 2];
         self.font_dpi = 0;
-        self.buttons = [null_mut(); 4];
+        self.buttons = [null_mut(); 5];
         self.previous = None;
         self.theme = None;
         self.drag = None;
@@ -2159,7 +2212,16 @@ pub fn run() -> Result<(), String> {
         env!("CARGO_PKG_VERSION")
     );
     let mut state = State::new();
+    let mut timer_interval = 250;
     loop {
+        let interval = if state.resize.is_some() { 33 } else { 250 };
+        if interval != timer_interval {
+            // SAFETY: replace the interval of our existing thread timer, not a second timer.
+            if unsafe { SetTimer(null_mut(), resources.timer, interval, null()) } == 0 {
+                return Err(last_error("could not update the timer"));
+            }
+            timer_interval = interval;
+        }
         // SAFETY: msg is a valid output structure; no HWND filter is applied.
         let result = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
         if result == -1 {
@@ -2201,7 +2263,9 @@ pub fn run() -> Result<(), String> {
                 }
             }
             WM_PANEL_COMMAND if !msg.hwnd.is_null() && msg.hwnd == panel.hwnd => {
-                if msg.wparam == BACK_ID {
+                if msg.wparam == DISMISS_ID {
+                    panel.hide(&desktops, true);
+                } else if msg.wparam == BACK_ID {
                     if let Err(error) = panel.open_home(state.paused) {
                         eprintln!("Organazio: {error}");
                     }
@@ -2290,6 +2354,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resize_start_ignores_queued_location_dirtiness_but_not_changed_context() {
+        let current = Snapshot {
+            desktop: Guid::default(),
+            windows: Vec::new(),
+        };
+        let mut state = State::new();
+        state.applied = Some(current.clone());
+        state.pending = None;
+        state.dirty = true;
+        assert!(state.can_begin_resize(&current));
+        state.paused = true;
+        assert!(!state.can_begin_resize(&current));
+        state.paused = false;
+        let mut changed = current.clone();
+        changed.desktop.a = 1;
+        assert!(!state.can_begin_resize(&changed));
+        state.applied = None;
+        assert!(!state.can_begin_resize(&current));
+    }
+
+    #[test]
+    fn resize_preview_is_absolute_reversible_and_does_not_mutate_initial_layout() {
+        let area = Rect {
+            left: 0,
+            top: 0,
+            right: 1200,
+            bottom: 800,
+        };
+        let initial = GridLayout::new(4);
+        let before = initial.cells(area, GAP)[0];
+        let id = WindowId { hwnd: 1, pid: 7 };
+        let mut session = ResizeSession {
+            id,
+            snapshot: Snapshot {
+                desktop: Guid::default(),
+                windows: Vec::new(),
+            },
+            monitor: 10,
+            area,
+            order: (1..=4).map(|hwnd| WindowId { hwnd, pid: 7 }).collect(),
+            before,
+            preview: initial.cells(area, GAP),
+            initial: initial.clone(),
+        };
+        let after = Rect {
+            right: before.right + 100,
+            bottom: before.bottom + 50,
+            ..before
+        };
+        let preview = session.layout_at(after);
+        let cells = preview.cells(area, GAP);
+        let updates = session.neighbor_updates(&cells);
+        assert_eq!(updates.len(), 3);
+        assert!(updates.iter().all(|(neighbor, _)| *neighbor != id));
+        session.preview = cells.clone();
+        assert!(session.neighbor_updates(&cells).is_empty());
+        assert_eq!(session.neighbor_updates(&initial.cells(area, GAP)).len(), 3);
+        assert_eq!(preview, session.layout_at(after));
+        assert_eq!(preview.cells(area, GAP)[0], after);
+        assert_eq!(session.initial, initial);
+        assert_eq!(session.layout_at(before), initial);
+        let moved = Rect {
+            left: before.left + 40,
+            right: before.right + 40,
+            top: before.top + 20,
+            bottom: before.bottom + 20,
+        };
+        assert_eq!(session.layout_at(moved), initial);
+    }
+
+    #[test]
+    fn panel_dismissal_is_not_a_manager_action() {
+        assert_eq!(MENU_ACTIONS[2], Action::Exit);
+        assert_ne!(DISMISS_ID, BACK_ID);
+        assert!(DISMISS_ID - MENU_ID >= MENU_ACTIONS.len());
+        assert!(BACK_ID - MENU_ID >= MENU_ACTIONS.len());
+    }
+
+    #[test]
     fn group_membership_resets_proportions_but_reordering_and_swaps_do_not() {
         let ids = [WindowId { hwnd: 1, pid: 7 }, WindowId { hwnd: 2, pid: 7 }];
         let area = Rect {
@@ -2351,6 +2494,8 @@ mod tests {
             area,
             order: vec![id],
             before: area,
+            initial: GridLayout::new(1),
+            preview: vec![area],
             snapshot: current.clone(),
         };
         let mut group = Group::default();
@@ -2547,9 +2692,9 @@ mod tests {
                 for (index, button) in panel.buttons.iter().enumerate() {
                     assert_eq!(
                         window_style(*button, -16) & 0x10000000 != 0,
-                        if index == 2 {
+                        if index == 4 {
                             true
-                        } else if index < 2 {
+                        } else if index < 3 {
                             page == Page::Home
                         } else {
                             page == Page::Shortcuts
@@ -2580,21 +2725,21 @@ mod tests {
                 let mut origin = Point::default();
                 GetClientRect(panel.hwnd, &mut client);
                 ClientToScreen(panel.hwnd, &mut origin);
-                GetWindowRect(panel.buttons[2], &mut exit);
+                GetWindowRect(panel.buttons[4], &mut exit);
                 GetWindowRect(panel.children[0], &mut heading);
                 assert!(
                     exit.left >= heading.right,
-                    "Exit must not overlap the heading"
+                    "Close panel must not overlap the heading"
                 );
                 assert_eq!(exit.right - origin.x, client.width() - 8 * dpi / 96);
                 assert_eq!(exit.top - origin.y, 8 * dpi / 96);
                 assert_eq!(exit.width(), 24 * dpi / 96);
                 let mut exit_text = [0u16; 64];
-                let length = GetWindowTextW(panel.buttons[2], exit_text.as_mut_ptr(), 64) as usize;
+                let length = GetWindowTextW(panel.buttons[4], exit_text.as_mut_ptr(), 64) as usize;
                 assert_eq!(
                     String::from_utf16_lossy(&exit_text[..length]),
-                    Action::Exit
-                        .menu_label(Language::from_langid(GetUserDefaultUILanguage()), false)
+                    Language::from_langid(GetUserDefaultUILanguage())
+                        .text("Close panel", "Закрыть панель")
                 );
                 if page == Page::Home {
                     let mut first = Rect::default();
@@ -2605,7 +2750,7 @@ mod tests {
                     assert_eq!((first.top, first.bottom), (second.top, second.bottom));
                     assert_eq!(
                         first.height(),
-                        104 * dpi / 96 - 66 * dpi / 96 - 2 * (dpi / 96)
+                        (142 * dpi / 96 - 66 * dpi / 96) / 2 - 2 * (dpi / 96)
                     );
                     let margin = 6 * dpi / 96 + dpi / 96;
                     assert_eq!(first.left - origin.x, margin);
@@ -2759,7 +2904,7 @@ mod tests {
                 Action::TogglePause
                     .menu_label(Language::from_langid(GetUserDefaultUILanguage()), true)
             );
-            for id in MENU_ID..=BACK_ID {
+            for id in MENU_ID..=DISMISS_ID {
                 SendMessageW(panel.hwnd, 0x0111, id, panel.buttons[id - MENU_ID] as isize);
                 let mut command: Msg = std::mem::zeroed();
                 assert_ne!(
