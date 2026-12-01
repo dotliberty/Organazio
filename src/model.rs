@@ -101,6 +101,29 @@ pub fn reconcile<T: Copy + Eq>(order: &mut Vec<T>, observed: &[T]) {
     }
 }
 
+/// Place below the cursor, flip above near the bottom, and clamp to the work area.
+pub fn popup_rect(work: Rect, cursor: (i32, i32), size: (i32, i32), gap: i32) -> Option<Rect> {
+    if work.width() <= 0 || work.height() <= 0 || size.0 <= 0 || size.1 <= 0 {
+        return None;
+    }
+    let width = size.0.min(work.width());
+    let height = size.1.min(work.height());
+    let left = cursor.0.clamp(work.left, work.right - width);
+    let below = cursor.1.saturating_add(gap.max(0));
+    let top = if below.saturating_add(height) <= work.bottom {
+        below
+    } else {
+        cursor.1.saturating_sub(gap.max(0)).saturating_sub(height)
+    }
+    .clamp(work.top, work.bottom - height);
+    Some(Rect {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,5 +194,17 @@ mod tests {
         assert_eq!(order, [3, 1, 4]);
         reconcile(&mut order, &[]);
         assert!(order.is_empty());
+    }
+
+    #[test]
+    fn popup_uses_cursor_and_flips_at_bottom_without_leaving_monitor() {
+        let below = popup_rect(AREA, (-1000, 100), (368, 260), 12).unwrap();
+        assert_eq!((below.left, below.top), (-1000, 112));
+        let edge = popup_rect(AREA, (-5, 1070), (368, 260), 12).unwrap();
+        assert_eq!(edge.right, AREA.right);
+        assert_eq!(edge.bottom, 1058);
+        let oversized = popup_rect(AREA, (-5000, -5000), (5000, 5000), 12).unwrap();
+        assert_eq!(oversized, AREA);
+        assert!(popup_rect(Rect::default(), (0, 0), (368, 260), 12).is_none());
     }
 }

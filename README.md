@@ -158,6 +158,7 @@ The implementation stays in one package. No plugin engine or unnecessary abstrac
 - `Language::from_langid` maps the primary language of `GetUserDefaultUILanguage` to Russian or English. Localization is selected when the panel opens, without reading files or calling a service.
 - `PanelWindow::toggle` captures the cursor and monitor, then opens the Home page. `popup_rect` is the pure shared placement rule for both pages: below the original cursor anchor, above it when needed, and clamped to the work area. Font sizing uses the target window's DPI, not the foreground application's monitor.
 - `PanelWindow::show_page` reuses one root HWND, switches visible controls, and lays out either the three Home tiles using the existing `grid` function or the compact shortcut list. Native owner-drawn buttons keep accessible text, focus indicators, and standard keyboard/click behavior.
+- `ensure_fonts` reuses fonts across pages and repeated openings at the same DPI. `show_page` never activates a hidden panel; only explicit invocation shows and activates it, so offscreen rendering tests do not steal focus.
 - `PanelWindow::dismiss_key` returns from Shortcuts to Home or hides Home on Escape. `hide` restores only a live current-desktop window. Losing activation hides without stealing focus. DPI changes hide the panel; the next opening recalculates geometry.
 - `MENU_ACTIONS` shares the existing `Action` enum. A single `dispatch_action` handles both hotkeys and menu commands, including pause state and shutdown. Owner-draw callbacks only paint or post commands; they do not mutate the manager.
 - The panel is recreated if its existing HWND belongs to another native desktop, rather than relying on undocumented desktop APIs or retaining a tool window on the wrong desktop.
@@ -176,11 +177,13 @@ No undocumented Explorer COM vtables, fake desktop hiding, automatic focus steal
 
 ### Verification
 
-The opt-in native appearance test creates only its own hidden panel, checks actual painted background/header pixels and native table colors for light, dark, and a system-color palette, then checks the setting-notification path. It does not register hotkeys, initialize tiling, move other windows, or write Windows settings:
+The opt-in native appearance test creates only its own hidden panel and renders both pages in light, dark, and a system-color palette. It checks backgrounds, tile borders, native table colors, font/brush reuse, control visibility, cursor placement, pause/resume labels, queued button commands, and setting-change notification delivery. It does not register hotkeys, initialize tiling, activate its hidden window, move other windows, or write Windows settings:
 
 ```powershell
 cargo test native_panel_palettes -- --ignored --test-threads=1
 ```
+
+For visual review, `ORGANAZIO_TEST_ARTIFACTS` may point to a temporary directory; the native test exports only its own hidden-panel renders there. It never captures the user's desktop.
 
 The initial prototype passed formatting, Clippy with `-D warnings`, and seven unit tests on Rust 1.100.1, `x86_64-pc-windows-gnu`. Tests cover grid bounds and overlap, negative monitor coordinates, tiny work areas, incomplete rows, directional neighbors, ordering, unique bindings, emergency controls, and FFI structure sizes. They do not validate real desktop transitions.
 
@@ -192,14 +195,16 @@ The local Alt+H update passed formatting, warning-free Clippy, release compilati
 
 Version 1.1.0 passed formatting, warning-free Clippy, release compilation, 14 regular tests, and the separately invoked native appearance test. The native test checks painted title, table, footer, and header backgrounds in light/dark/system-color palettes, native table text colors, brush reuse, and delivery of a setting-change notification. The installed v1.1.0 process started successfully and its table background matched the existing Windows dark-app preference. Windows appearance settings were not changed during verification. Real High Contrast transitions and a full multi-monitor/DPI compatibility matrix remain manual-test work.
 
+Version 1.2.0 passed formatting, warning-free Clippy, release compilation, 16 regular tests, and the separately invoked native panel test. New checks cover cursor anchoring and edge clamping, the shared three-action menu, resume labels, page-specific control visibility, cached fonts, queued native button commands, and both pages' light/dark/system-color rendering. Offscreen Home and Keys renders were visually inspected. These checks do not replace interactive keyboard, multi-monitor/DPI, or desktop-transition testing.
+
 Before calling a release stable, test two desktops and two monitors, rapid switching, moving windows between desktops, minimize/restore, floating and pinned windows, DPI changes, monitor reconnection, Explorer restart, pause, and exit. Save work before testing.
 
 ## Roadmap
 
-- Remove the console in release builds using the Windows subsystem, while retaining bounded file diagnostics and a visible startup-error path. Deferred at the user's request; still not implemented in v1.1.0.
+- Remove the console in release builds using the Windows subsystem, while retaining bounded file diagnostics and a visible startup-error path. Deferred at the user's request; still not implemented in v1.2.0.
 - Complete and record the native desktop compatibility matrix and idle CPU/memory measurements.
 - Consider configurable exclusions and bindings only after the desktop behavior is reliable.
-- Evolve the Alt+H panel into a small Flow Launcher-like command/search surface without a webview. This iteration adds only shortcut help: no application indexing, search service, plugins, or extra background process.
+- Evolve the Alt+H dashboard into a small Flow Launcher-like command/search surface without a webview. Version 1.2.0 adds navigation and the existing pause/exit actions, not application indexing, a search service, plugins, or an extra background process.
 
 ## Artwork
 

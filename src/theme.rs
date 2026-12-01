@@ -35,16 +35,16 @@ impl Palette {
     pub fn for_theme(theme: Theme, system: Self) -> Self {
         match theme {
             Theme::Light => Self {
-                background: rgb(247, 249, 252),
-                text: rgb(23, 32, 44),
-                header: rgb(233, 237, 243),
-                header_text: rgb(23, 32, 44),
+                background: rgb(250, 250, 250),
+                text: rgb(37, 37, 37),
+                header: rgb(222, 222, 222),
+                header_text: rgb(37, 37, 37),
             },
             Theme::Dark => Self {
-                background: rgb(23, 26, 32),
-                text: rgb(237, 242, 247),
-                header: rgb(34, 40, 51),
-                header_text: rgb(237, 242, 247),
+                background: rgb(21, 21, 21),
+                text: rgb(225, 225, 225),
+                header: rgb(49, 49, 49),
+                header_text: rgb(225, 225, 225),
             },
             Theme::System => system,
         }

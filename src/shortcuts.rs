@@ -5,6 +5,7 @@ use crate::model::Direction;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Help,
+    Shortcuts,
     Focus(Direction),
     Swap(Direction),
     ToggleFloating,
@@ -18,8 +19,10 @@ pub enum Action {
 
 pub const ALT: u32 = 1;
 pub const SHIFT: u32 = 4;
+pub const MENU_ACTIONS: [Action; 3] = [Action::Shortcuts, Action::TogglePause, Action::Exit];
 pub const BINDINGS: &[(u32, u32, Action)] = &[
     (ALT, b'H' as u32, Action::Help),
+    (ALT, 0x25, Action::Focus(Direction::Left)),
     (ALT, b'J' as u32, Action::Focus(Direction::Down)),
     (ALT, b'K' as u32, Action::Focus(Direction::Up)),
     (ALT, b'L' as u32, Action::Focus(Direction::Right)),
@@ -27,7 +30,6 @@ pub const BINDINGS: &[(u32, u32, Action)] = &[
     (ALT | SHIFT, b'J' as u32, Action::Swap(Direction::Down)),
     (ALT | SHIFT, b'K' as u32, Action::Swap(Direction::Up)),
     (ALT | SHIFT, b'L' as u32, Action::Swap(Direction::Right)),
-    (ALT, 0x25, Action::Focus(Direction::Left)),
     (ALT, 0x28, Action::Focus(Direction::Down)),
     (ALT, 0x26, Action::Focus(Direction::Up)),
     (ALT, 0x27, Action::Focus(Direction::Right)),
@@ -82,34 +84,35 @@ pub fn help_columns(language: Language) -> [&'static str; 3] {
 }
 
 impl Action {
-    fn caption(self, language: Language) -> (&'static str, &'static str) {
+    pub fn caption(self, language: Language) -> (&'static str, &'static str) {
         let (emoji, english, russian) = match self {
-            Self::Help => (
-                "🐉",
-                "Show / hide shortcuts",
-                "Показать / скрыть сочетания клавиш",
-            ),
-            Self::Focus(Direction::Left) => ("⬅️", "Focus left", "Фокус влево"),
-            Self::Focus(Direction::Down) => ("⬇️", "Focus down", "Фокус вниз"),
-            Self::Focus(Direction::Up) => ("⬆️", "Focus up", "Фокус вверх"),
-            Self::Focus(Direction::Right) => ("➡️", "Focus right", "Фокус вправо"),
-            Self::Swap(Direction::Left) => ("🔀", "Swap left", "Обмен с окном слева"),
-            Self::Swap(Direction::Down) => ("🔀", "Swap down", "Обмен с окном снизу"),
-            Self::Swap(Direction::Up) => ("🔀", "Swap up", "Обмен с окном сверху"),
-            Self::Swap(Direction::Right) => ("🔀", "Swap right", "Обмен с окном справа"),
-            Self::ToggleFloating => ("🪶", "Toggle floating", "Плавающее окно / сетка"),
-            Self::Tile => ("🧩", "Return to grid", "Вернуть окно в сетку"),
-            Self::ToggleMaximize => ("🔲", "Maximize / restore", "Развернуть / восстановить"),
-            Self::Minimize => ("📥", "Minimize window", "Свернуть окно"),
-            Self::TogglePause => (
-                "⏯️",
-                "Pause / resume tiling",
-                "Пауза / продолжение раскладки",
-            ),
-            Self::Close => ("✖️", "Close window", "Закрыть окно"),
-            Self::Exit => ("🚪", "Exit Organazio", "Выйти из Organazio"),
+            Self::Help => ("🐉", "Menu", "Меню"),
+            Self::Shortcuts => ("⌨️", "Keys", "Клавиши"),
+            Self::Focus(Direction::Left) => ("⬅️", "Focus ←", "Фокус ←"),
+            Self::Focus(Direction::Down) => ("⬇️", "Focus ↓", "Фокус ↓"),
+            Self::Focus(Direction::Up) => ("⬆️", "Focus ↑", "Фокус ↑"),
+            Self::Focus(Direction::Right) => ("➡️", "Focus →", "Фокус →"),
+            Self::Swap(Direction::Left) => ("🔀", "Swap ←", "Обмен ←"),
+            Self::Swap(Direction::Down) => ("🔀", "Swap ↓", "Обмен ↓"),
+            Self::Swap(Direction::Up) => ("🔀", "Swap ↑", "Обмен ↑"),
+            Self::Swap(Direction::Right) => ("🔀", "Swap →", "Обмен →"),
+            Self::ToggleFloating => ("🪶", "Float", "Плавающее"),
+            Self::Tile => ("🧩", "Grid", "Сетка"),
+            Self::ToggleMaximize => ("🔲", "Maximize", "Развернуть"),
+            Self::Minimize => ("📥", "Minimize", "Свернуть"),
+            Self::TogglePause => ("⏯️", "Pause", "Пауза"),
+            Self::Close => ("✖️", "Close", "Закрыть"),
+            Self::Exit => ("🚪", "Exit", "Выход"),
         };
         (emoji, language.text(english, russian))
+    }
+
+    pub fn menu_label(self, language: Language, paused: bool) -> &'static str {
+        if self == Self::TogglePause && paused {
+            language.text("Resume", "Продолжить")
+        } else {
+            self.caption(language).1
+        }
     }
 }
 
@@ -155,12 +158,12 @@ pub fn help_rows(language: Language) -> Vec<HelpRow> {
     rows.push(HelpRow {
         emoji: "🖥️",
         keys: "Win+Ctrl+← / →".into(),
-        description: language.text("Switch Windows desktop", "Переключить рабочий стол Windows"),
+        description: language.text("Desktops", "Столы"),
     });
     rows.push(HelpRow {
         emoji: "🗂️",
         keys: "Win+Tab".into(),
-        description: language.text("Windows Task View", "Обзор рабочих столов Windows"),
+        description: language.text("Overview", "Обзор"),
     });
     rows
 }
@@ -205,12 +208,32 @@ mod tests {
         }
         assert_eq!(
             rows.iter()
-                .filter(|row| row.description == "Focus down")
+                .filter(|row| row.description == "Focus ↓")
                 .count(),
             1
         );
         assert!(rows.iter().all(|row| !row.emoji.is_empty()));
         assert_eq!(rows.len(), 18);
+    }
+
+    #[test]
+    fn menu_reuses_real_actions_and_pause_has_a_resume_label() {
+        assert_eq!(
+            MENU_ACTIONS,
+            [Action::Shortcuts, Action::TogglePause, Action::Exit]
+        );
+        for language in [Language::English, Language::Russian] {
+            assert_ne!(
+                Action::TogglePause.menu_label(language, false),
+                Action::TogglePause.menu_label(language, true)
+            );
+            for action in [Action::Shortcuts, Action::Exit] {
+                assert_eq!(
+                    action.menu_label(language, false),
+                    action.menu_label(language, true)
+                );
+            }
+        }
     }
 
     #[test]

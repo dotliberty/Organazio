@@ -1,6 +1,6 @@
 //! All FFI and unsafe boundaries live here; COM stays on the message-loop thread.
-use crate::model::{grid, neighbor, reconcile, Rect};
-use crate::shortcuts::{help_columns, help_rows, Action, Language, BINDINGS};
+use crate::model::{grid, neighbor, popup_rect, reconcile, Rect};
+use crate::shortcuts::{help_columns, help_rows, Action, Language, BINDINGS, MENU_ACTIONS};
 use crate::theme::{Palette, Theme};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
@@ -18,6 +18,9 @@ const WM_TIMER: u32 = 0x0113;
 const WM_HOTKEY: u32 = 0x0312;
 const WM_WAKE: u32 = 0x8001;
 const WM_APPEARANCE: u32 = 0x8002;
+const WM_PANEL_COMMAND: u32 = 0x8003;
+const MENU_ID: usize = 100;
+const BACK_ID: usize = MENU_ID + MENU_ACTIONS.len();
 const GAP: i32 = 6;
 static THREAD: AtomicU32 = AtomicU32::new(0);
 
@@ -30,6 +33,7 @@ struct Guid {
     d: [u8; 8],
 }
 
+#[derive(Clone, Copy, Default)]
 #[repr(C)]
 struct Point {
     x: i32,
@@ -117,24 +121,18 @@ struct HighContrast {
 }
 
 #[repr(C)]
-struct Notification {
-    from: Hwnd,
-    id: usize,
-    code: u32,
-}
-
-#[repr(C)]
-struct CustomDraw {
-    notification: Notification,
-    stage: u32,
+struct DrawItem {
+    control_type: u32,
+    control_id: u32,
+    item_id: u32,
+    action: u32,
+    state: u32,
+    hwnd: Hwnd,
     dc: Handle,
     rect: Rect,
-    item: usize,
-    state: u32,
-    data: isize,
+    data: usize,
 }
 
-type SubclassCallback = unsafe extern "system" fn(Hwnd, u32, usize, isize, usize, usize) -> isize;
 type EventCallback = unsafe extern "system" fn(Handle, u32, Hwnd, i32, i32, u32, u32);
 
 #[link(name = "user32")]
@@ -158,6 +156,8 @@ extern "system" {
     fn GetShellWindow() -> Hwnd;
     fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
     fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> Handle;
+    fn MonitorFromPoint(point: Point, flags: u32) -> Handle;
+    fn GetCursorPos(point: *mut Point) -> i32;
     fn GetMonitorInfoW(monitor: Handle, info: *mut MonitorInfo) -> i32;
     fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn SetForegroundWindow(hwnd: Hwnd) -> i32;
@@ -202,10 +202,14 @@ extern "system" {
     fn DestroyWindow(hwnd: Hwnd) -> i32;
     fn ShowWindow(hwnd: Hwnd, command: i32) -> i32;
     fn SetWindowTextW(hwnd: Hwnd, text: *const u16) -> i32;
+    fn GetWindowTextW(hwnd: Hwnd, text: *mut u16, count: i32) -> i32;
     fn SendMessageW(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> isize;
     fn GetAncestor(hwnd: Hwnd, flags: u32) -> Hwnd;
     fn GetDpiForWindow(hwnd: Hwnd) -> u32;
     fn SetFocus(hwnd: Hwnd) -> Hwnd;
+    fn GetFocus() -> Hwnd;
+    fn GetDlgCtrlID(hwnd: Hwnd) -> i32;
+    fn IsDialogMessageW(hwnd: Hwnd, message: *mut Msg) -> i32;
     fn MoveWindow(hwnd: Hwnd, x: i32, y: i32, width: i32, height: i32, repaint: i32) -> i32;
     fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
     fn LoadCursorW(instance: Handle, name: *const u16) -> Handle;
@@ -213,6 +217,7 @@ extern "system" {
     fn SystemParametersInfoW(action: u32, parameter: u32, data: Handle, flags: u32) -> i32;
     fn GetSysColor(index: i32) -> u32;
     fn FillRect(dc: Handle, rect: *const Rect, brush: Handle) -> i32;
+    fn FrameRect(dc: Handle, rect: *const Rect, brush: Handle) -> i32;
     fn DrawTextW(dc: Handle, text: *const u16, count: i32, rect: *mut Rect, format: u32) -> i32;
     fn InvalidateRect(hwnd: Hwnd, rect: *const Rect, erase: i32) -> i32;
 }
@@ -220,9 +225,6 @@ extern "system" {
 #[link(name = "comctl32")]
 extern "system" {
     fn InitCommonControlsEx(controls: *const CommonControls) -> i32;
-    fn SetWindowSubclass(hwnd: Hwnd, callback: SubclassCallback, id: usize, data: usize) -> i32;
-    fn RemoveWindowSubclass(hwnd: Hwnd, callback: SubclassCallback, id: usize) -> i32;
-    fn DefSubclassProc(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> isize;
 }
 
 #[link(name = "uxtheme")]
@@ -269,6 +271,8 @@ extern "system" {
     fn SaveDC(dc: Handle) -> i32;
     fn RestoreDC(dc: Handle, saved: i32) -> i32;
     fn SelectObject(dc: Handle, object: Handle) -> Handle;
+    fn GetStockObject(index: i32) -> Handle;
+    fn SetDCBrushColor(dc: Handle, color: u32) -> u32;
 }
 
 #[link(name = "kernel32")]
@@ -844,6 +848,7 @@ struct PanelTheme {
     background: Cell<Handle>,
     header: Cell<Handle>,
     dark: Cell<bool>,
+    glyph_font: Cell<Handle>,
 }
 
 impl PanelTheme {
@@ -909,72 +914,85 @@ unsafe fn panel_theme_pointer(hwnd: Hwnd) -> *const PanelTheme {
     }
 }
 
-unsafe extern "system" fn themed_list_procedure(
-    hwnd: Hwnd,
-    message: u32,
-    wparam: usize,
-    lparam: isize,
-    id: usize,
-    parent: usize,
-) -> isize {
-    // SAFETY: the subclass reference is our parent HWND; WM_NOTIFY data is borrowed
-    // only for this call. The Rc outlives both parent and child destruction.
+/// Draw all menu tiles with the same fonts, palette, and native focus state.
+unsafe fn draw_tile(item: &DrawItem, theme: &PanelTheme) {
+    // SAFETY: WM_DRAWITEM borrows this DC; SaveDC/RestoreDC preserve its state.
     unsafe {
-        if message == 0x0082 {
-            RemoveWindowSubclass(hwnd, themed_list_procedure, id);
+        let saved = SaveDC(item.dc);
+        if saved == 0 {
+            return;
         }
-        if message == 0x004e && lparam != 0 {
-            let notification = &*(lparam as *const Notification);
-            let header = SendMessageW(hwnd, 0x101f, 0, 0) as Hwnd;
-            let theme = panel_theme_pointer(parent as Hwnd);
-            if notification.from == header && notification.code as i32 == -12 && !theme.is_null() {
-                let theme = &*theme;
-                let draw = &*(lparam as *const CustomDraw);
-                if !theme.header.get().is_null() && draw.stage == 1 {
-                    // Paint the entire header, including the unused trailing strip.
-                    let saved = SaveDC(draw.dc);
-                    if saved != 0 {
-                        FillRect(draw.dc, &draw.rect, theme.header.get());
-                        SetTextColor(draw.dc, theme.colors.get().header_text);
-                        SetBkMode(draw.dc, 1);
-                        let font = SendMessageW(header, 0x0031, 0, 0) as Handle;
-                        if !font.is_null() {
-                            SelectObject(draw.dc, font);
-                        }
-                        let language = Language::from_langid(GetUserDefaultUILanguage());
-                        let captions = help_columns(language);
-                        for (index, caption) in captions.iter().enumerate() {
-                            let mut rect = Rect::default();
-                            if SendMessageW(
-                                header,
-                                0x1207,
-                                index,
-                                (&mut rect as *mut Rect) as isize,
-                            ) == 0
-                            {
-                                continue;
-                            }
-                            rect.left += (8 * GetDpiForWindow(header).max(96) / 96) as i32;
-                            let caption = wide(caption);
-                            DrawTextW(
-                                draw.dc,
-                                caption.as_ptr(),
-                                (caption.len() - 1) as i32,
-                                &mut rect,
-                                0x0004 | 0x0020 | 0x0800 | 0x8000,
-                            );
-                        }
-                        RestoreDC(draw.dc, saved);
-                        return 4; // CDRF_SKIPDEFAULT
-                    }
-                }
+        let colors = theme.colors.get();
+        let active = item.state & (1 | 0x10 | 0x40) != 0;
+        FillRect(
+            item.dc,
+            &item.rect,
+            if active {
+                theme.header.get()
+            } else {
+                theme.background.get()
+            },
+        );
+        SetDCBrushColor(
+            item.dc,
+            if active || colors.header == colors.background {
+                colors.text
+            } else {
+                colors.header
+            },
+        );
+        FrameRect(item.dc, &item.rect, GetStockObject(18));
+        SetTextColor(item.dc, colors.text);
+        SetBkMode(item.dc, 1);
+        let font = SendMessageW(item.hwnd, 0x0031, 0, 0) as Handle;
+        if !font.is_null() {
+            SelectObject(item.dc, font);
+        }
+        let back = item.control_id as usize == BACK_ID;
+        let mut text = [0u16; 64];
+        let length = if back {
+            text[0] = '←' as u16;
+            1
+        } else {
+            GetWindowTextW(item.hwnd, text.as_mut_ptr(), text.len() as i32)
+        };
+        let dpi = GetDpiForWindow(item.hwnd).max(96) as i32;
+        let mut label = item.rect;
+        if !back {
+            label.top += 28 * dpi / 96;
+        }
+        DrawTextW(
+            item.dc,
+            text.as_ptr(),
+            length,
+            &mut label,
+            0x0001 | 0x0004 | 0x0020 | 0x0800,
+        );
+        if !back {
+            if let Some(action) = (item.control_id as usize)
+                .checked_sub(MENU_ID)
+                .and_then(|i| MENU_ACTIONS.get(i))
+            {
+                SelectObject(item.dc, theme.glyph_font.get());
+                let language = Language::from_langid(GetUserDefaultUILanguage());
+                let glyph = wide(action.caption(language).0);
+                let mut icon = item.rect;
+                icon.top += 7 * dpi / 96;
+                icon.bottom = icon.top + 30 * dpi / 96;
+                DrawTextW(
+                    item.dc,
+                    glyph.as_ptr(),
+                    (glyph.len() - 1) as i32,
+                    &mut icon,
+                    0x0001 | 0x0004 | 0x0020,
+                );
             }
         }
-        DefSubclassProc(hwnd, message, wparam, lparam)
+        RestoreDC(item.dc, saved);
     }
 }
 
-unsafe extern "system" fn help_procedure(
+unsafe extern "system" fn panel_procedure(
     hwnd: Hwnd,
     message: u32,
     wparam: usize,
@@ -986,10 +1004,21 @@ unsafe extern "system" fn help_procedure(
         if matches!(message, 0x001a | 0x0015 | 0x031a) {
             PostMessageW(hwnd, WM_APPEARANCE, 0, 0);
         }
+        if message == 0x0111 && lparam != 0 && wparam >> 16 == 0 {
+            PostMessageW(hwnd, WM_PANEL_COMMAND, wparam & 0xffff, 0);
+            return 0;
+        }
         let theme = panel_theme_pointer(hwnd);
         if !theme.is_null() {
             let theme = &*theme;
             if !theme.background.get().is_null() {
+                if message == 0x002b && lparam != 0 {
+                    let item = &*(lparam as *const DrawItem);
+                    if item.control_type == 4 {
+                        draw_tile(item, theme);
+                        return 1;
+                    }
+                }
                 if message == 0x0014 {
                     let mut rect = Rect::default();
                     GetClientRect(hwnd, &mut rect);
@@ -1021,16 +1050,51 @@ unsafe extern "system" fn help_procedure(
 }
 
 #[derive(Default)]
-struct HelpWindow {
+struct PanelWindow {
     hwnd: Hwnd,
     children: [Hwnd; 3], // Heading, report list, dismissal hint.
-    fonts: [Handle; 2],
+    fonts: [Handle; 4],
+    font_dpi: u32,
+    buttons: [Hwnd; 4],
+    page: Page,
+    anchor: Point,
+    area: Rect,
     previous: Option<WindowId>,
     theme: Option<Rc<PanelTheme>>,
 }
 
-impl HelpWindow {
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Page {
+    #[default]
+    Home,
+    Shortcuts,
+}
+
+fn ui_font(face: &str, size: i32, weight: i32, dpi: u32) -> Handle {
+    // SAFETY: face is null-terminated and CreateFont copies it.
+    unsafe {
+        CreateFontW(
+            -(size * dpi as i32 / 96).max(1),
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            wide(face).as_ptr(),
+        )
+    }
+}
+
+impl PanelWindow {
     fn create(&mut self, area: Rect) -> Result<(), String> {
+        self.area = area;
         if !self.hwnd.is_null() {
             return Ok(());
         }
@@ -1045,10 +1109,10 @@ impl HelpWindow {
                 return Err(last_error("could not initialize native list controls"));
             }
             let instance = GetModuleHandleW(null());
-            let name = wide("Organazio.Shortcuts");
+            let name = wide("Organazio.Panel");
             let class = WindowClass {
                 style: 0,
-                procedure: help_procedure,
+                procedure: panel_procedure,
                 class_extra: 0,
                 window_extra: 0,
                 instance,
@@ -1063,7 +1127,7 @@ impl HelpWindow {
                 return Err(last_error("could not register the shortcut panel class"));
             }
             self.hwnd = CreateWindowExW(
-                0x80,
+                0x80 | 0x10000, // Tool window with native child keyboard navigation.
                 name.as_ptr(),
                 wide("Organazio").as_ptr(),
                 0x80000000 | 0x00800000, // WS_POPUP | WS_BORDER, initially hidden.
@@ -1087,9 +1151,11 @@ impl HelpWindow {
             self.theme = Some(theme);
             for (index, control) in ["STATIC", "SysListView32", "STATIC"].iter().enumerate() {
                 let extra = if index == 1 {
-                    0x0001 | 0x0004 | 0x0008 | 0x8000
+                    0x0001 | 0x0004 | 0x0008 | 0x8000 | 0x4000 | 0x10000 // No redundant header.
+                } else if index == 0 {
+                    1 // Center the wordmark.
                 } else {
-                    0
+                    2 // Right-aligned Esc hint.
                 };
                 self.children[index] = CreateWindowExW(
                     0,
@@ -1112,20 +1178,28 @@ impl HelpWindow {
                 }
             }
             SendMessageW(self.children[1], 0x1036, 0, 0x10000 | 0x0020 | 0x4000);
-            if SetWindowSubclass(
-                self.children[1],
-                themed_list_procedure,
-                1,
-                self.hwnd as usize,
-            ) == 0
-            {
-                let error = last_error("could not attach the themed table header");
-                self.destroy();
-                return Err(error);
-            }
             SetWindowTheme(self.children[1], wide("Explorer").as_ptr(), null());
-            let header = SendMessageW(self.children[1], 0x101f, 0, 0) as Hwnd;
-            SetWindowTheme(header, wide("").as_ptr(), wide("").as_ptr());
+            for index in 0..self.buttons.len() {
+                self.buttons[index] = CreateWindowExW(
+                    0,
+                    wide("BUTTON").as_ptr(),
+                    null(),
+                    0x40000000 | 0x10000 | 0x000b | if index == 0 { 0x20000 } else { 0 },
+                    0,
+                    0,
+                    1,
+                    1,
+                    self.hwnd,
+                    (MENU_ID + index) as Handle,
+                    instance,
+                    null_mut(),
+                );
+                if self.buttons[index].is_null() {
+                    let error = last_error("could not create a menu tile");
+                    self.destroy();
+                    return Err(error);
+                }
+            }
         }
         Ok(())
     }
@@ -1150,107 +1224,85 @@ impl HelpWindow {
                 let dark = i32::from(appearance == Theme::Dark);
                 DwmSetWindowAttribute(self.hwnd, 20, (&dark as *const i32).cast(), 4);
             }
-            for child in [
-                self.hwnd,
-                self.children[0],
-                list,
-                self.children[2],
-                SendMessageW(list, 0x101f, 0, 0) as Hwnd,
-            ] {
+            for child in [self.hwnd, self.children[0], list, self.children[2]]
+                .into_iter()
+                .chain(self.buttons)
+            {
                 InvalidateRect(child, null(), 1);
             }
         }
         Ok(())
     }
 
-    fn populate(&mut self, language: Language, dpi: u32) -> Result<(), String> {
-        let scale = |value: i32| (value * dpi as i32 / 96).max(1);
-        // SAFETY: children are live, and SendMessage copies text synchronously.
+    fn ensure_fonts(&mut self, dpi: u32) -> Result<(), String> {
+        if self.font_dpi == dpi && !self.fonts[0].is_null() {
+            return Ok(());
+        }
+        // SAFETY: children are live and receive owned font handles.
         // Fonts are replaced only after all controls stop referring to the old ones.
         unsafe {
-            let face = wide("Segoe UI Emoji");
             let fonts = [
-                CreateFontW(
-                    -scale(20),
-                    0,
-                    0,
-                    0,
-                    600,
-                    0,
-                    0,
-                    0,
-                    1,
-                    0,
-                    0,
-                    5,
-                    0,
-                    face.as_ptr(),
-                ),
-                CreateFontW(
-                    -scale(14),
-                    0,
-                    0,
-                    0,
-                    400,
-                    0,
-                    0,
-                    0,
-                    1,
-                    0,
-                    0,
-                    5,
-                    0,
-                    face.as_ptr(),
-                ),
+                ui_font("Consolas", 30, 600, dpi),
+                ui_font("Consolas", 13, 400, dpi),
+                ui_font("Segoe UI Emoji", 13, 400, dpi),
+                ui_font("Segoe UI Emoji", 20, 400, dpi),
             ];
             if fonts.iter().any(|font| font.is_null()) {
+                let error = last_error("could not create panel fonts");
                 for font in fonts {
                     if !font.is_null() {
                         DeleteObject(font);
                     }
                 }
-                return Err(last_error("could not create shortcut panel fonts"));
+                return Err(error);
             }
             for (index, &child) in self.children.iter().enumerate() {
-                SendMessageW(child, 0x0030, fonts[usize::from(index != 0)] as usize, 1);
+                let font = fonts[match index {
+                    0 => 0,
+                    1 => 2,
+                    _ => 1,
+                }];
+                SendMessageW(child, 0x0030, font as usize, 1);
+            }
+            for button in self.buttons {
+                SendMessageW(button, 0x0030, fonts[1] as usize, 1);
+            }
+            if let Some(theme) = &self.theme {
+                theme.glyph_font.set(fonts[3]);
             }
             for old in std::mem::replace(&mut self.fonts, fonts) {
                 if !old.is_null() {
                     DeleteObject(old);
                 }
             }
-            SetWindowTextW(
-                self.children[0],
-                wide(language.text(
-                    "🐉 Organazio · Keyboard shortcuts",
-                    "🐉 Organazio · Сочетания клавиш",
-                ))
-                .as_ptr(),
-            );
-            SetWindowTextW(
-                self.children[2],
-                wide(language.text(
-                    "Esc / Alt+H / click outside to close",
-                    "Esc / Alt+H / клик вне окна — закрыть",
-                ))
-                .as_ptr(),
-            );
+            self.font_dpi = dpi;
+        }
+        Ok(())
+    }
+
+    fn populate(&mut self, language: Language, dpi: u32) -> Result<(), String> {
+        self.ensure_fonts(dpi)?;
+        let scale = |value: i32| (value * dpi as i32 / 96).max(1);
+        // SAFETY: children are live and copy supplied UTF-16 text synchronously.
+        unsafe {
+            SetWindowTextW(self.children[0], wide("Organazio").as_ptr());
+            SetWindowTextW(self.children[2], wide("Esc").as_ptr());
             let mut client = Rect::default();
             if GetClientRect(self.hwnd, &mut client) == 0 {
                 return Err(last_error("could not measure the shortcut panel"));
             }
             let padding = scale(16);
             let width = (client.width() - 2 * padding).max(1);
-            let table_top = scale(60);
-            let table_height = (client.height() - table_top - scale(48)).max(1);
-            if MoveWindow(self.children[0], padding, padding, width, scale(36), 1) == 0
+            let table_top = scale(76);
+            let table_height = (client.height() - table_top - scale(34)).max(1);
+            if MoveWindow(self.children[0], padding, scale(14), width, scale(48), 1) == 0
                 || MoveWindow(self.children[1], padding, table_top, width, table_height, 1) == 0
                 || MoveWindow(
                     self.children[2],
                     padding,
-                    client.height() - scale(32),
+                    client.height() - scale(26),
                     width,
-                    scale(24),
+                    scale(20),
                     1,
                 ) == 0
             {
@@ -1318,7 +1370,109 @@ impl HelpWindow {
         Ok(())
     }
 
-    fn toggle(&mut self, desktops: &DesktopManager) -> Result<(), String> {
+    fn update_paused(&self, paused: bool) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        // SAFETY: labels are copied by our live native buttons.
+        unsafe {
+            let language = Language::from_langid(GetUserDefaultUILanguage());
+            for (index, action) in MENU_ACTIONS.iter().enumerate() {
+                SetWindowTextW(
+                    self.buttons[index],
+                    wide(action.menu_label(language, paused)).as_ptr(),
+                );
+                InvalidateRect(self.buttons[index], null(), 1);
+            }
+            SetWindowTextW(
+                self.buttons[3],
+                wide(language.text("Back", "Назад")).as_ptr(),
+            );
+        }
+    }
+
+    fn show_page(&mut self, page: Page, paused: bool) -> Result<(), String> {
+        if self.hwnd.is_null() {
+            return Err("panel has not been created".into());
+        }
+        self.page = page;
+        // SAFETY: move only our own panel; controls remain owned by it.
+        unsafe {
+            let dpi = GetDpiForWindow(self.hwnd).max(96);
+            let scale = |n: i32| (n * dpi as i32 / 96).max(1);
+            let size = if page == Page::Home {
+                (scale(368), scale(266))
+            } else {
+                (scale(640), scale(520))
+            };
+            let rect = popup_rect(self.area, (self.anchor.x, self.anchor.y), size, scale(10))
+                .ok_or("no work area for the panel")?;
+            if SetWindowPos(
+                self.hwnd,
+                null_mut(),
+                rect.left,
+                rect.top,
+                rect.width(),
+                rect.height(),
+                0x0014,
+            ) == 0
+            {
+                return Err(last_error("could not position the panel"));
+            }
+            self.populate(Language::from_langid(GetUserDefaultUILanguage()), dpi)?;
+            self.update_paused(paused);
+            let mut client = Rect::default();
+            GetClientRect(self.hwnd, &mut client);
+            let tiles = grid(
+                Rect {
+                    left: scale(12),
+                    top: scale(78),
+                    right: client.right - scale(12),
+                    bottom: client.bottom - scale(34),
+                },
+                3,
+                scale(4),
+            );
+            if tiles.len() != 3 {
+                return Err("work area is too small for menu tiles".into());
+            }
+            for (index, rect) in tiles.iter().enumerate() {
+                MoveWindow(
+                    self.buttons[index],
+                    rect.left,
+                    rect.top,
+                    rect.width(),
+                    rect.height(),
+                    1,
+                );
+                ShowWindow(self.buttons[index], if page == Page::Home { 8 } else { 0 });
+            }
+            MoveWindow(
+                self.buttons[3],
+                scale(16),
+                scale(22),
+                scale(32),
+                scale(32),
+                1,
+            );
+            ShowWindow(self.buttons[3], if page == Page::Shortcuts { 8 } else { 0 });
+            ShowWindow(
+                self.children[1],
+                if page == Page::Shortcuts { 8 } else { 0 },
+            );
+            self.refresh_theme()?;
+            if IsWindowVisible(self.hwnd) != 0 {
+                SetFocus(if page == Page::Home {
+                    self.buttons[0]
+                } else {
+                    self.children[1]
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn toggle(&mut self, desktops: &DesktopManager, paused: bool) -> Result<(), String> {
         // SAFETY: window queries do not transfer ownership or dereference the HWND.
         let foreground = unsafe { GetForegroundWindow() };
         if !self.hwnd.is_null() {
@@ -1336,10 +1490,16 @@ impl HelpWindow {
                 }
             }
         }
-        // SAFETY: get the foreground monitor; Win32 validates the handle.
-        let monitor = unsafe { MonitorFromWindow(foreground, 2) };
+        // SAFETY: use physical cursor coordinates in the per-monitor-aware process.
+        let mut cursor = Point::default();
+        if unsafe { GetCursorPos(&mut cursor) } == 0 {
+            return Err(last_error("could not locate the cursor"));
+        }
+        let monitor = unsafe { MonitorFromPoint(cursor, 2) };
         let area = monitor_area(monitor as isize).ok_or("could not locate the active monitor")?;
         self.create(area)?;
+        self.area = area;
+        self.anchor = cursor;
         // SAFETY: move only our hidden panel to the target monitor before querying DPI.
         unsafe {
             SetWindowPos(
@@ -1352,31 +1512,7 @@ impl HelpWindow {
                 0x0004 | 0x0010,
             );
         }
-        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96);
-        let scale = |value: i32| value * dpi as i32 / 96;
-        let width = scale(720).min((area.width() - scale(32)).max(1));
-        let height = scale(600).min((area.height() - scale(32)).max(1));
-        // SAFETY: size and center our own still-hidden window.
-        if unsafe {
-            SetWindowPos(
-                self.hwnd,
-                null_mut(),
-                area.left + (area.width() - width) / 2,
-                area.top + (area.height() - height) / 2,
-                width,
-                height,
-                0x0004 | 0x0010,
-            )
-        } == 0
-        {
-            return Err(last_error("could not position the shortcut panel"));
-        }
-        // SAFETY: returns the current user's display-language identifier.
-        self.populate(
-            Language::from_langid(unsafe { GetUserDefaultUILanguage() }),
-            dpi,
-        )?;
-        self.refresh_theme()?;
+        self.show_page(Page::Home, paused)?;
         let mut pid = 0;
         unsafe {
             GetWindowThreadProcessId(foreground, &mut pid);
@@ -1392,21 +1528,45 @@ impl HelpWindow {
                 ShowWindow(self.hwnd, 0);
                 return Err("Windows rejected activation of the shortcut panel".into());
             }
-            SetFocus(self.children[1]);
+            SetFocus(self.buttons[0]);
         }
         Ok(())
     }
 
-    fn dismiss_key(&mut self, message: &Msg, desktops: &DesktopManager) -> bool {
-        if self.hwnd.is_null() || message.message != 0x0100 || message.wparam != 0x1b {
+    fn dismiss_key(&mut self, message: &Msg, desktops: &DesktopManager, paused: bool) -> bool {
+        if !self.owns(message) || message.message != 0x0100 {
             return false;
         }
-        // SAFETY: GetAncestor validates the message HWND; GA_ROOT includes children.
-        if unsafe { GetAncestor(message.hwnd, 2) } != self.hwnd {
-            return false;
+        if message.wparam == 0x1b {
+            if self.page == Page::Shortcuts {
+                if let Err(error) = self.show_page(Page::Home, paused) {
+                    eprintln!("Organazio: {error}");
+                    self.hide(desktops, true);
+                }
+            } else {
+                self.hide(desktops, true);
+            }
+            return true;
         }
-        self.hide(desktops, true);
-        true
+        if message.wparam == 0x0d {
+            // SAFETY: only native buttons owned by this panel dispatch menu commands.
+            let id = unsafe { GetDlgCtrlID(GetFocus()) } as usize;
+            if (MENU_ID..=BACK_ID).contains(&id) {
+                unsafe {
+                    PostMessageW(self.hwnd, WM_PANEL_COMMAND, id, 0);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn owns(&self, message: &Msg) -> bool {
+        // SAFETY: GetAncestor validates the HWND; null thread messages cannot match.
+        !self.hwnd.is_null()
+            && !message.hwnd.is_null()
+            && unsafe { IsWindowVisible(self.hwnd) } != 0
+            && unsafe { GetAncestor(message.hwnd, 2) } == self.hwnd
     }
 
     fn hide(&mut self, desktops: &DesktopManager, restore: bool) {
@@ -1443,16 +1603,37 @@ impl HelpWindow {
         }
         self.hwnd = null_mut();
         self.children = [null_mut(); 3];
-        self.fonts = [null_mut(); 2];
+        self.fonts = [null_mut(); 4];
+        self.font_dpi = 0;
+        self.buttons = [null_mut(); 4];
         self.previous = None;
         self.theme = None;
     }
 }
 
-impl Drop for HelpWindow {
+impl Drop for PanelWindow {
     fn drop(&mut self) {
         self.destroy();
     }
+}
+
+/// One dispatch path for global bindings and dashboard buttons.
+fn dispatch_action(
+    action: Action,
+    state: &mut State,
+    panel: &mut PanelWindow,
+    desktops: &DesktopManager,
+) -> Result<bool, String> {
+    match action {
+        Action::Exit => return Ok(true),
+        Action::Help => panel.toggle(desktops, state.paused)?,
+        Action::Shortcuts => panel.show_page(Page::Shortcuts, state.paused)?,
+        _ => {
+            state.command(action, desktops);
+            panel.update_paused(state.paused);
+        }
+    }
+    Ok(false)
 }
 
 unsafe extern "system" fn event_callback(
@@ -1548,7 +1729,7 @@ pub fn run() -> Result<(), String> {
     }
     // Declared after resources so the interface is released before COM teardown.
     let desktops = DesktopManager::new()?;
-    let mut help = HelpWindow::default();
+    let mut panel = PanelWindow::default();
     // SAFETY: Msg is a Win32 POD; PeekMessage creates this thread's message queue.
     let mut msg: Msg = unsafe { std::mem::zeroed() };
     unsafe {
@@ -1589,22 +1770,38 @@ pub fn run() -> Result<(), String> {
         if result == 0 {
             break;
         }
-        if help.dismiss_key(&msg, &desktops) {
+        if panel.dismiss_key(&msg, &desktops, state.paused) {
+            continue;
+        }
+        // SAFETY: native dialog navigation is limited to this visible panel's children.
+        if panel.owns(&msg) && unsafe { IsDialogMessageW(panel.hwnd, &mut msg) } != 0 {
             continue;
         }
         match msg.message {
             WM_HOTKEY if msg.hwnd.is_null() => {
                 if let Some(&(_, _, action)) = BINDINGS.get(msg.wparam) {
-                    if matches!(action, Action::Exit) {
-                        break;
+                    match dispatch_action(action, &mut state, &mut panel, &desktops) {
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        Err(error) => eprintln!("Organazio: {error}"),
                     }
-                    if matches!(action, Action::Help) {
-                        if let Err(error) = help.toggle(&desktops) {
-                            eprintln!("Organazio: {error}");
-                        }
-                        continue;
+                }
+            }
+            WM_PANEL_COMMAND if !msg.hwnd.is_null() && msg.hwnd == panel.hwnd => {
+                if msg.wparam == BACK_ID {
+                    if let Err(error) = panel.show_page(Page::Home, state.paused) {
+                        eprintln!("Organazio: {error}");
                     }
-                    state.command(action, &desktops);
+                } else if let Some(action) = msg
+                    .wparam
+                    .checked_sub(MENU_ID)
+                    .and_then(|i| MENU_ACTIONS.get(i))
+                {
+                    match dispatch_action(*action, &mut state, &mut panel, &desktops) {
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        Err(error) => eprintln!("Organazio: {error}"),
+                    }
                 }
             }
             WM_WAKE => {
@@ -1631,8 +1828,8 @@ pub fn run() -> Result<(), String> {
             WM_TIMER if msg.hwnd.is_null() && msg.wparam == resources.timer => {
                 state.refresh(&desktops)
             }
-            WM_APPEARANCE if !msg.hwnd.is_null() && msg.hwnd == help.hwnd => {
-                if let Err(error) = help.refresh_theme() {
+            WM_APPEARANCE if !msg.hwnd.is_null() && msg.hwnd == panel.hwnd => {
+                if let Err(error) = panel.refresh_theme() {
                     eprintln!("Organazio: {error}");
                 }
             }
@@ -1665,6 +1862,15 @@ mod tests {
         fn CreateCompatibleBitmap(dc: Handle, width: i32, height: i32) -> Handle;
         fn DeleteDC(dc: Handle) -> i32;
         fn GetPixel(dc: Handle, x: i32, y: i32) -> u32;
+        fn GetDIBits(
+            dc: Handle,
+            bitmap: Handle,
+            first: u32,
+            lines: u32,
+            pixels: Handle,
+            info: Handle,
+            colors: u32,
+        ) -> i32;
     }
 
     struct DpiGuard(Handle);
@@ -1681,6 +1887,46 @@ mod tests {
         dc: Handle,
         bitmap: Handle,
         old: Handle,
+    }
+    impl Capture {
+        fn export(&self, name: &str) {
+            let Some(directory) = std::env::var_os("ORGANAZIO_TEST_ARTIFACTS") else {
+                return;
+            };
+            let mut pixels = vec![0u8; 720 * 600 * 3];
+            let mut info = [0u32; 10];
+            info[0] = 40;
+            info[1] = 720;
+            info[2] = 600;
+            info[3] = 1 | (24 << 16);
+            info[5] = pixels.len() as u32;
+            // SAFETY: deselect the owned bitmap before reading its 24-bit DIB.
+            unsafe {
+                SelectObject(self.dc, self.old);
+                let lines = GetDIBits(
+                    self.dc,
+                    self.bitmap,
+                    0,
+                    600,
+                    pixels.as_mut_ptr().cast(),
+                    info.as_mut_ptr().cast(),
+                    0,
+                );
+                SelectObject(self.dc, self.bitmap);
+                assert_eq!(lines, 600);
+            }
+            let mut bmp = b"BM".to_vec();
+            for value in [54 + pixels.len() as u32, 0, 54] {
+                bmp.extend_from_slice(&value.to_le_bytes());
+            }
+            for value in info {
+                bmp.extend_from_slice(&value.to_le_bytes());
+            }
+            bmp.extend_from_slice(&pixels);
+            let directory = std::path::PathBuf::from(directory);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join(name), bmp).unwrap();
+        }
     }
     impl Drop for Capture {
         fn drop(&mut self) {
@@ -1700,7 +1946,7 @@ mod tests {
         // No COM desktop manager, hooks, global hotkeys, or other application HWNDs.
         unsafe {
             let _dpi = DpiGuard(SetThreadDpiAwarenessContext(-4isize as Handle));
-            let mut panel = HelpWindow::default();
+            let mut panel = PanelWindow::default();
             panel
                 .create(Rect {
                     left: 0,
@@ -1719,65 +1965,143 @@ mod tests {
             let bitmap = CreateCompatibleBitmap(screen, 720, 600);
             ReleaseDC(null_mut(), screen);
             assert!(!dc.is_null() && !bitmap.is_null());
-            let _capture = Capture {
+            let capture = Capture {
                 dc,
                 bitmap,
                 old: SelectObject(dc, bitmap),
             };
-            let header = SendMessageW(panel.children[1], 0x101f, 0, 0) as Hwnd;
-            let mut root_rect = Rect::default();
-            let mut header_rect = Rect::default();
-            assert_ne!(GetWindowRect(panel.hwnd, &mut root_rect), 0);
-            assert_ne!(GetWindowRect(header, &mut header_rect), 0);
-            for mode in [Theme::Light, Theme::Dark, Theme::System] {
-                let colors = Palette::for_theme(
-                    mode,
-                    Palette {
-                        background: 0,
-                        text: 0xffffff,
-                        header: 0,
-                        header_text: 0xffffff,
-                    },
-                );
-                panel.apply_theme(mode, colors).unwrap();
-                let brush = panel.theme.as_ref().unwrap().background.get();
-                panel.apply_theme(mode, colors).unwrap();
+            for page in [Page::Home, Page::Shortcuts] {
+                panel.show_page(page, false).unwrap();
+                let fonts = panel.fonts;
+                panel.show_page(page, false).unwrap();
+                assert_eq!(fonts, panel.fonts, "page layout must reuse cached fonts");
                 assert_eq!(
-                    brush,
-                    panel.theme.as_ref().unwrap().background.get(),
-                    "unchanged colors must reuse brushes"
+                    window_style(panel.children[1], -16) & 0x10000000 != 0,
+                    page == Page::Shortcuts
                 );
-                assert_eq!(
-                    SendMessageW(panel.children[1], 0x1000, 0, 0) as u32,
-                    colors.background
-                );
-                assert_eq!(
-                    SendMessageW(panel.children[1], 0x1023, 0, 0) as u32,
-                    colors.text
-                );
-                // WM_PRINT without PRF_CHECKVISIBLE renders our hidden native controls.
-                SendMessageW(panel.hwnd, 0x0317, dc as usize, 0x001e);
-                assert_eq!(
-                    GetPixel(dc, 6, 6),
-                    colors.background,
-                    "{mode:?} panel background"
-                );
-                for (x, y) in [(650, 30), (650, 530), (650, 580)] {
+                for (index, button) in panel.buttons.iter().enumerate() {
                     assert_eq!(
-                        GetPixel(dc, x, y),
-                        colors.background,
-                        "{mode:?} title/table/footer background at {x},{y}"
+                        window_style(*button, -16) & 0x10000000 != 0,
+                        if index < 3 {
+                            page == Page::Home
+                        } else {
+                            page == Page::Shortcuts
+                        }
                     );
                 }
+                let dpi = GetDpiForWindow(panel.hwnd).max(96) as i32;
+                let size = if page == Page::Home {
+                    (368 * dpi / 96, 266 * dpi / 96)
+                } else {
+                    (640 * dpi / 96, 520 * dpi / 96)
+                };
+                let expected = popup_rect(
+                    panel.area,
+                    (panel.anchor.x, panel.anchor.y),
+                    size,
+                    10 * dpi / 96,
+                )
+                .unwrap();
+                let mut actual = Rect::default();
+                assert_ne!(GetWindowRect(panel.hwnd, &mut actual), 0);
                 assert_eq!(
-                    GetPixel(
-                        dc,
-                        header_rect.right - root_rect.left - 30,
-                        header_rect.top - root_rect.top + 3
-                    ),
-                    colors.header,
-                    "{mode:?} header background"
+                    actual, expected,
+                    "native placement must follow the shared cursor rule"
                 );
+                for mode in [Theme::Light, Theme::Dark, Theme::System] {
+                    let colors = Palette::for_theme(
+                        mode,
+                        Palette {
+                            background: 0,
+                            text: 0xffffff,
+                            header: 0,
+                            header_text: 0xffffff,
+                        },
+                    );
+                    panel.apply_theme(mode, colors).unwrap();
+                    let brush = panel.theme.as_ref().unwrap().background.get();
+                    panel.apply_theme(mode, colors).unwrap();
+                    assert_eq!(
+                        brush,
+                        panel.theme.as_ref().unwrap().background.get(),
+                        "unchanged colors must reuse brushes"
+                    );
+                    assert_eq!(
+                        SendMessageW(panel.children[1], 0x1000, 0, 0) as u32,
+                        colors.background
+                    );
+                    assert_eq!(
+                        SendMessageW(panel.children[1], 0x1023, 0, 0) as u32,
+                        colors.text
+                    );
+                    // WM_PRINT without PRF_CHECKVISIBLE renders our hidden native controls.
+                    SendMessageW(panel.hwnd, 0x0317, dc as usize, 0x001e);
+                    assert_eq!(
+                        GetPixel(dc, 6, 6),
+                        colors.background,
+                        "{mode:?} panel background"
+                    );
+                    let samples: &[(i32, i32)] = if page == Page::Shortcuts {
+                        &[(600, 30), (600, 470), (580, 500)]
+                    } else {
+                        &[(6, 70), (6, 240)]
+                    };
+                    for &(x, y) in samples {
+                        assert_eq!(
+                            GetPixel(dc, x, y),
+                            colors.background,
+                            "{mode:?} title/table/footer background at {x},{y}"
+                        );
+                    }
+                    if page == Page::Home {
+                        let mut root = Rect::default();
+                        let mut tile = Rect::default();
+                        GetWindowRect(panel.hwnd, &mut root);
+                        GetWindowRect(panel.buttons[0], &mut tile);
+                        let border = if colors.header == colors.background {
+                            colors.text
+                        } else {
+                            colors.header
+                        };
+                        assert_eq!(
+                            GetPixel(dc, tile.left - root.left, tile.top - root.top),
+                            border,
+                            "{mode:?} tile border"
+                        );
+                        assert_eq!(
+                            GetPixel(dc, tile.left - root.left + 3, tile.top - root.top + 3),
+                            colors.background,
+                            "{mode:?} tile surface"
+                        );
+                    }
+                    capture.export(&format!(
+                        "{}-{mode:?}.bmp",
+                        if page == Page::Home { "home" } else { "keys" }
+                    ));
+                }
+            }
+            panel.update_paused(true);
+            let mut caption = [0u16; 64];
+            let length = GetWindowTextW(panel.buttons[1], caption.as_mut_ptr(), 64) as usize;
+            assert_eq!(
+                String::from_utf16_lossy(&caption[..length]),
+                Action::TogglePause
+                    .menu_label(Language::from_langid(GetUserDefaultUILanguage()), true)
+            );
+            for id in MENU_ID..=BACK_ID {
+                SendMessageW(panel.hwnd, 0x0111, id, panel.buttons[id - MENU_ID] as isize);
+                let mut command: Msg = std::mem::zeroed();
+                assert_ne!(
+                    PeekMessageW(
+                        &mut command,
+                        panel.hwnd,
+                        WM_PANEL_COMMAND,
+                        WM_PANEL_COMMAND,
+                        1
+                    ),
+                    0
+                );
+                assert_eq!(command.wparam, id);
             }
             // A real WM_SETTINGCHANGE must queue the same update consumed by run().
             SendMessageW(panel.hwnd, 0x001a, 0, 0);
@@ -1814,17 +2138,9 @@ mod tests {
             }
         );
         assert_eq!(
-            size_of::<Notification>(),
+            size_of::<DrawItem>(),
             if cfg!(target_pointer_width = "64") {
-                24
-            } else {
-                12
-            }
-        );
-        assert_eq!(
-            size_of::<CustomDraw>(),
-            if cfg!(target_pointer_width = "64") {
-                80
+                64
             } else {
                 48
             }
