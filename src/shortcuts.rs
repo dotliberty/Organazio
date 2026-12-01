@@ -17,6 +17,12 @@ pub enum Action {
     Exit,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionSource {
+    Hotkey,
+    Menu,
+}
+
 pub const ALT: u32 = 1;
 pub const SHIFT: u32 = 4;
 pub const MENU_ACTIONS: [Action; 3] = [Action::Shortcuts, Action::TogglePause, Action::Exit];
@@ -84,6 +90,10 @@ pub fn help_columns(language: Language) -> [&'static str; 3] {
 }
 
 impl Action {
+    pub fn dismisses_panel(self, source: ActionSource) -> bool {
+        source == ActionSource::Menu && !matches!(self, Self::Help | Self::Shortcuts)
+    }
+
     pub fn caption(self, language: Language) -> (&'static str, &'static str) {
         let (emoji, english, russian) = match self {
             Self::Help => ("🐉", "Menu", "Меню"),
@@ -234,6 +244,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn immediate_menu_actions_dismiss_but_navigation_and_hotkeys_do_not() {
+        for action in MENU_ACTIONS {
+            assert_eq!(
+                action.dismisses_panel(ActionSource::Menu),
+                action != Action::Shortcuts
+            );
+            assert!(!action.dismisses_panel(ActionSource::Hotkey));
+        }
+        assert!(!Action::Help.dismisses_panel(ActionSource::Menu));
     }
 
     #[test]

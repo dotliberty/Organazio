@@ -101,14 +101,27 @@ pub fn reconcile<T: Copy + Eq>(order: &mut Vec<T>, observed: &[T]) {
     }
 }
 
-/// Place below the cursor, flip above near the bottom, and clamp to the work area.
-pub fn popup_rect(work: Rect, cursor: (i32, i32), size: (i32, i32), gap: i32) -> Option<Rect> {
+/// Fit a window at a requested position without leaving the work area.
+pub fn rect_at(work: Rect, position: (i32, i32), size: (i32, i32)) -> Option<Rect> {
     if work.width() <= 0 || work.height() <= 0 || size.0 <= 0 || size.1 <= 0 {
         return None;
     }
     let width = size.0.min(work.width());
     let height = size.1.min(work.height());
-    let left = cursor.0.clamp(work.left, work.right - width);
+    let left = position.0.clamp(work.left, work.right - width);
+    let top = position.1.clamp(work.top, work.bottom - height);
+    Some(Rect {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    })
+}
+
+/// Place below the cursor, flip above near the bottom, and clamp to the work area.
+pub fn popup_rect(work: Rect, cursor: (i32, i32), size: (i32, i32), gap: i32) -> Option<Rect> {
+    let mut rect = rect_at(work, cursor, size)?;
+    let height = rect.height();
     let below = cursor.1.saturating_add(gap.max(0));
     let top = if below.saturating_add(height) <= work.bottom {
         below
@@ -116,12 +129,32 @@ pub fn popup_rect(work: Rect, cursor: (i32, i32), size: (i32, i32), gap: i32) ->
         cursor.1.saturating_sub(gap.max(0)).saturating_sub(height)
     }
     .clamp(work.top, work.bottom - height);
-    Some(Rect {
-        left,
-        top,
-        right: left + width,
-        bottom: top + height,
-    })
+    rect.top = top;
+    rect.bottom = top + height;
+    Some(rect)
+}
+
+pub fn centered_rect(work: Rect, size: (i32, i32)) -> Option<Rect> {
+    let fitted = rect_at(work, (work.left, work.top), size)?;
+    rect_at(
+        work,
+        (
+            work.left + (work.width() - fitted.width()) / 2,
+            work.top + (work.height() - fitted.height()) / 2,
+        ),
+        size,
+    )
+}
+
+pub fn drag_position(origin: (i32, i32), pressed: (i32, i32), cursor: (i32, i32)) -> (i32, i32) {
+    let axis = |origin: i32, pressed: i32, cursor: i32| {
+        (i64::from(origin) + i64::from(cursor) - i64::from(pressed))
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    };
+    (
+        axis(origin.0, pressed.0, cursor.0),
+        axis(origin.1, pressed.1, cursor.1),
+    )
 }
 
 #[cfg(test)]
@@ -206,5 +239,34 @@ mod tests {
         let oversized = popup_rect(AREA, (-5000, -5000), (5000, 5000), 12).unwrap();
         assert_eq!(oversized, AREA);
         assert!(popup_rect(Rect::default(), (0, 0), (368, 260), 12).is_none());
+    }
+
+    #[test]
+    fn help_centering_is_independent_of_cursor_or_previous_position() {
+        let center = centered_rect(AREA, (640, 520)).unwrap();
+        assert_eq!(
+            center,
+            Rect {
+                left: -1280,
+                top: 280,
+                right: -640,
+                bottom: 800
+            }
+        );
+        assert_eq!(centered_rect(AREA, (5000, 5000)), Some(AREA));
+        assert!(centered_rect(Rect::default(), (640, 520)).is_none());
+    }
+
+    #[test]
+    fn dragging_preserves_the_grab_offset_and_supports_negative_monitors() {
+        assert_eq!(
+            drag_position((-1800, 100), (-1700, 120), (-1500, 350)),
+            (-1600, 330)
+        );
+        assert_eq!(drag_position((20, 40), (30, 50), (30, 50)), (20, 40));
+        assert_eq!(
+            drag_position((i32::MAX, 0), (0, 0), (100, 0)),
+            (i32::MAX, 0)
+        );
     }
 }

@@ -1,6 +1,10 @@
 //! All FFI and unsafe boundaries live here; COM stays on the message-loop thread.
-use crate::model::{grid, neighbor, popup_rect, reconcile, Rect};
-use crate::shortcuts::{help_columns, help_rows, Action, Language, BINDINGS, MENU_ACTIONS};
+use crate::model::{
+    centered_rect, drag_position, grid, neighbor, popup_rect, reconcile, rect_at, Rect,
+};
+use crate::shortcuts::{
+    help_columns, help_rows, Action, ActionSource, Language, BINDINGS, MENU_ACTIONS,
+};
 use crate::theme::{Palette, Theme};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
@@ -19,6 +23,7 @@ const WM_HOTKEY: u32 = 0x0312;
 const WM_WAKE: u32 = 0x8001;
 const WM_APPEARANCE: u32 = 0x8002;
 const WM_PANEL_COMMAND: u32 = 0x8003;
+const WM_PANEL_LAYOUT: u32 = 0x8004;
 const MENU_ID: usize = 100;
 const BACK_ID: usize = MENU_ID + MENU_ACTIONS.len();
 const GAP: i32 = 6;
@@ -158,6 +163,10 @@ extern "system" {
     fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> Handle;
     fn MonitorFromPoint(point: Point, flags: u32) -> Handle;
     fn GetCursorPos(point: *mut Point) -> i32;
+    fn ClientToScreen(hwnd: Hwnd, point: *mut Point) -> i32;
+    fn SetCapture(hwnd: Hwnd) -> Hwnd;
+    fn GetCapture() -> Hwnd;
+    fn ReleaseCapture() -> i32;
     fn GetMonitorInfoW(monitor: Handle, info: *mut MonitorInfo) -> i32;
     fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn SetForegroundWindow(hwnd: Hwnd) -> i32;
@@ -803,6 +812,15 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
+fn pointer_screen(message: &Msg) -> Option<Point> {
+    let mut point = Point {
+        x: message.lparam as i16 as i32,
+        y: (message.lparam >> 16) as i16 as i32,
+    };
+    // SAFETY: mouse messages carry signed client coordinates for their HWND.
+    (unsafe { ClientToScreen(message.hwnd, &mut point) } != 0).then_some(point)
+}
+
 fn system_appearance() -> (Theme, Palette) {
     let mut value = 0u32;
     let mut size = size_of::<u32>() as u32;
@@ -849,6 +867,7 @@ struct PanelTheme {
     header: Cell<Handle>,
     dark: Cell<bool>,
     glyph_font: Cell<Handle>,
+    layout_pending: Cell<bool>,
 }
 
 impl PanelTheme {
@@ -1009,6 +1028,29 @@ unsafe extern "system" fn panel_procedure(
             return 0;
         }
         let theme = panel_theme_pointer(hwnd);
+        if message == 0x02e0 && lparam != 0 {
+            let rect = &*(lparam as *const Rect);
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                rect.left,
+                rect.top,
+                rect.width(),
+                rect.height(),
+                0x0014,
+            );
+            if !theme.is_null() {
+                (*theme).layout_pending.set(true);
+            }
+            PostMessageW(hwnd, WM_PANEL_LAYOUT, 0, 0);
+            return 0;
+        }
+        if matches!(message, 0x001f | 0x0215) {
+            if message == 0x001f && GetCapture() == hwnd {
+                ReleaseCapture();
+            }
+            PostMessageW(hwnd, WM_PANEL_LAYOUT, 0, 0);
+        }
         if !theme.is_null() {
             let theme = &*theme;
             if !theme.background.get().is_null() {
@@ -1035,12 +1077,14 @@ unsafe extern "system" fn panel_procedure(
         }
     }
     if message == 0x0010 // WM_CLOSE: never quit the manager when the panel closes.
-        || message == 0x02e0 // WM_DPICHANGED: recompute fonts/layout on the next opening.
         || (message == 0x0006 && wparam & 0xffff == 0)
     // WA_INACTIVE
     {
         // SAFETY: this callback receives our live window; hiding is non-destructive.
         unsafe {
+            if GetCapture() == hwnd {
+                ReleaseCapture();
+            }
             ShowWindow(hwnd, 0);
         }
         return 0;
@@ -1059,8 +1103,22 @@ struct PanelWindow {
     page: Page,
     anchor: Point,
     area: Rect,
+    home: Option<HomePlacement>,
+    drag: Option<PanelDrag>,
     previous: Option<WindowId>,
     theme: Option<Rc<PanelTheme>>,
+}
+
+#[derive(Clone, Copy)]
+struct HomePlacement {
+    area: Rect,
+    position: Point,
+}
+
+#[derive(Clone, Copy)]
+struct PanelDrag {
+    origin: Point,
+    pressed: Point,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -1395,9 +1453,24 @@ impl PanelWindow {
         if self.hwnd.is_null() {
             return Err("panel has not been created".into());
         }
+        self.finish_drag(false);
         self.page = page;
         // SAFETY: move only our own panel; controls remain owned by it.
         unsafe {
+            if page == Page::Home {
+                if let Some(home) = self.home {
+                    self.area = home.area;
+                    SetWindowPos(
+                        self.hwnd,
+                        null_mut(),
+                        home.position.x,
+                        home.position.y,
+                        0,
+                        0,
+                        0x0015,
+                    );
+                }
+            }
             let dpi = GetDpiForWindow(self.hwnd).max(96);
             let scale = |n: i32| (n * dpi as i32 / 96).max(1);
             let size = if page == Page::Home {
@@ -1405,8 +1478,14 @@ impl PanelWindow {
             } else {
                 (scale(640), scale(520))
             };
-            let rect = popup_rect(self.area, (self.anchor.x, self.anchor.y), size, scale(10))
-                .ok_or("no work area for the panel")?;
+            let rect = match page {
+                Page::Shortcuts => centered_rect(self.area, size),
+                Page::Home => match self.home {
+                    Some(home) => rect_at(self.area, (home.position.x, home.position.y), size),
+                    None => popup_rect(self.area, (self.anchor.x, self.anchor.y), size, scale(10)),
+                },
+            }
+            .ok_or("no work area for the panel")?;
             if SetWindowPos(
                 self.hwnd,
                 null_mut(),
@@ -1419,6 +1498,25 @@ impl PanelWindow {
             {
                 return Err(last_error("could not position the panel"));
             }
+            if page == Page::Home {
+                self.home = Some(HomePlacement {
+                    area: self.area,
+                    position: Point {
+                        x: rect.left,
+                        y: rect.top,
+                    },
+                });
+            }
+        }
+        self.layout(paused)
+    }
+
+    fn layout(&mut self, paused: bool) -> Result<(), String> {
+        // SAFETY: child layout never repositions or activates the root window.
+        unsafe {
+            let dpi = GetDpiForWindow(self.hwnd).max(96);
+            let scale = |n: i32| (n * dpi as i32 / 96).max(1);
+            let page = self.page;
             self.populate(Language::from_langid(GetUserDefaultUILanguage()), dpi)?;
             self.update_paused(paused);
             let mut client = Rect::default();
@@ -1468,6 +1566,28 @@ impl PanelWindow {
                     self.children[1]
                 });
             }
+            if let Some(theme) = &self.theme {
+                theme.layout_pending.set(false);
+            }
+        }
+        Ok(())
+    }
+
+    fn open_shortcuts(&mut self, paused: bool) -> Result<(), String> {
+        self.finish_drag(false);
+        // SAFETY: choose the monitor containing our menu, including after a drag.
+        let monitor = unsafe { MonitorFromWindow(self.hwnd, 2) };
+        self.area = monitor_area(monitor as isize).ok_or("could not locate the menu's monitor")?;
+        self.show_page(Page::Shortcuts, paused)
+    }
+
+    fn service_layout(&mut self, paused: bool) -> Result<(), String> {
+        if self
+            .theme
+            .as_ref()
+            .is_some_and(|theme| theme.layout_pending.replace(false))
+        {
+            self.layout(paused)?;
         }
         Ok(())
     }
@@ -1500,6 +1620,7 @@ impl PanelWindow {
         self.create(area)?;
         self.area = area;
         self.anchor = cursor;
+        self.home = None;
         // SAFETY: move only our hidden panel to the target monitor before querying DPI.
         unsafe {
             SetWindowPos(
@@ -1569,10 +1690,114 @@ impl PanelWindow {
             && unsafe { GetAncestor(message.hwnd, 2) } == self.hwnd
     }
 
+    fn drag_target(&self, hwnd: Hwnd) -> bool {
+        !hwnd.is_null() && [self.hwnd, self.children[0], self.children[2]].contains(&hwnd)
+    }
+
+    fn handle_pointer(&mut self, message: &Msg) -> bool {
+        // SAFETY: capture queries and movement affect only our own root HWND.
+        unsafe {
+            if self.drag.is_some() && GetCapture() != self.hwnd {
+                self.finish_drag(false);
+            }
+            if message.message == 0x0201 && self.owns(message) && self.drag_target(message.hwnd) {
+                let Some(pressed) = pointer_screen(message) else {
+                    return false;
+                };
+                let mut rect = Rect::default();
+                if GetWindowRect(self.hwnd, &mut rect) == 0 {
+                    return false;
+                }
+                SetCapture(self.hwnd);
+                if GetCapture() == self.hwnd {
+                    self.drag = Some(PanelDrag {
+                        origin: Point {
+                            x: rect.left,
+                            y: rect.top,
+                        },
+                        pressed,
+                    });
+                    return true;
+                }
+            }
+            let Some(drag) = self.drag else { return false };
+            if message.message == 0x0100 && message.wparam == 0x1b {
+                self.finish_drag(true);
+                return true;
+            }
+            if message.message == 0x0202 {
+                if let Some(released) = pointer_screen(message) {
+                    let (x, y) = drag_position(
+                        (drag.origin.x, drag.origin.y),
+                        (drag.pressed.x, drag.pressed.y),
+                        (released.x, released.y),
+                    );
+                    SetWindowPos(self.hwnd, null_mut(), x, y, 0, 0, 0x0015);
+                }
+                self.finish_drag(false);
+                return true;
+            }
+            if message.message == 0x0200 && message.hwnd == self.hwnd {
+                let mut cursor = Point::default();
+                if GetCursorPos(&mut cursor) != 0 {
+                    let (x, y) = drag_position(
+                        (drag.origin.x, drag.origin.y),
+                        (drag.pressed.x, drag.pressed.y),
+                        (cursor.x, cursor.y),
+                    );
+                    if SetWindowPos(self.hwnd, null_mut(), x, y, 0, 0, 0x0015) == 0 {
+                        self.finish_drag(false);
+                    }
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn finish_drag(&mut self, restore: bool) {
+        // SAFETY: release capture only when it belongs to our HWND; never another app.
+        unsafe {
+            if !self.hwnd.is_null() && GetCapture() == self.hwnd {
+                ReleaseCapture();
+            }
+            let Some(drag) = self.drag.take() else { return };
+            if restore {
+                SetWindowPos(
+                    self.hwnd,
+                    null_mut(),
+                    drag.origin.x,
+                    drag.origin.y,
+                    0,
+                    0,
+                    0x0015,
+                );
+            }
+            if self.page == Page::Home {
+                let mut rect = Rect::default();
+                if GetWindowRect(self.hwnd, &mut rect) != 0 {
+                    let area =
+                        monitor_area(MonitorFromWindow(self.hwnd, 2) as isize).unwrap_or(self.area);
+                    self.home = Some(HomePlacement {
+                        area,
+                        position: Point {
+                            x: rect.left,
+                            y: rect.top,
+                        },
+                    });
+                    self.area = area;
+                }
+            }
+        }
+    }
+
     fn hide(&mut self, desktops: &DesktopManager, restore: bool) {
         if self.hwnd.is_null() {
             return;
         }
+        self.finish_drag(false);
+        // Do not steal focus if activation already moved to another application.
+        let restore = restore && unsafe { GetForegroundWindow() } == self.hwnd;
         // SAFETY: we own the panel; hiding it never affects managed application windows.
         unsafe {
             ShowWindow(self.hwnd, 0);
@@ -1590,6 +1815,7 @@ impl PanelWindow {
     }
 
     fn destroy(&mut self) {
+        self.finish_drag(false);
         // SAFETY: destroying the parent destroys its children; fonts are released afterwards.
         unsafe {
             if !self.hwnd.is_null() {
@@ -1608,6 +1834,8 @@ impl PanelWindow {
         self.buttons = [null_mut(); 4];
         self.previous = None;
         self.theme = None;
+        self.home = None;
+        self.drag = None;
     }
 }
 
@@ -1620,14 +1848,18 @@ impl Drop for PanelWindow {
 /// One dispatch path for global bindings and dashboard buttons.
 fn dispatch_action(
     action: Action,
+    source: ActionSource,
     state: &mut State,
     panel: &mut PanelWindow,
     desktops: &DesktopManager,
 ) -> Result<bool, String> {
+    if action.dismisses_panel(source) {
+        panel.hide(desktops, true);
+    }
     match action {
         Action::Exit => return Ok(true),
         Action::Help => panel.toggle(desktops, state.paused)?,
-        Action::Shortcuts => panel.show_page(Page::Shortcuts, state.paused)?,
+        Action::Shortcuts => panel.open_shortcuts(state.paused)?,
         _ => {
             state.command(action, desktops);
             panel.update_paused(state.paused);
@@ -1748,8 +1980,8 @@ pub fn run() -> Result<(), String> {
         resources.hotkeys.push(id as i32);
     }
     for (min, max) in [(3, 3), (0x000a, 0x0017), (0x8000, 0x800b)] {
-        // SAFETY: callback uses the WinEvent ABI and lives for the process; OUTOFCONTEXT.
-        let hook = unsafe { SetWinEventHook(min, max, null_mut(), event_callback, 0, 0, 0) };
+        // SAFETY: OUTOFCONTEXT | SKIPOWNPROCESS; our popup never triggers retiling.
+        let hook = unsafe { SetWinEventHook(min, max, null_mut(), event_callback, 0, 0, 2) };
         if hook.is_null() {
             return Err(last_error("could not subscribe to window events"));
         }
@@ -1774,6 +2006,12 @@ pub fn run() -> Result<(), String> {
         if result == 0 {
             break;
         }
+        if let Err(error) = panel.service_layout(state.paused) {
+            eprintln!("Organazio: {error}");
+        }
+        if panel.handle_pointer(&msg) {
+            continue;
+        }
         if panel.dismiss_key(&msg, &desktops, state.paused) {
             continue;
         }
@@ -1787,7 +2025,13 @@ pub fn run() -> Result<(), String> {
         match msg.message {
             WM_HOTKEY if msg.hwnd.is_null() => {
                 if let Some(&(_, _, action)) = BINDINGS.get(msg.wparam) {
-                    match dispatch_action(action, &mut state, &mut panel, &desktops) {
+                    match dispatch_action(
+                        action,
+                        ActionSource::Hotkey,
+                        &mut state,
+                        &mut panel,
+                        &desktops,
+                    ) {
                         Ok(true) => break,
                         Ok(false) => {}
                         Err(error) => eprintln!("Organazio: {error}"),
@@ -1804,7 +2048,13 @@ pub fn run() -> Result<(), String> {
                     .checked_sub(MENU_ID)
                     .and_then(|i| MENU_ACTIONS.get(i))
                 {
-                    match dispatch_action(*action, &mut state, &mut panel, &desktops) {
+                    match dispatch_action(
+                        *action,
+                        ActionSource::Menu,
+                        &mut state,
+                        &mut panel,
+                        &desktops,
+                    ) {
                         Ok(true) => break,
                         Ok(false) => {}
                         Err(error) => eprintln!("Organazio: {error}"),
@@ -1840,6 +2090,7 @@ pub fn run() -> Result<(), String> {
                     eprintln!("Organazio: {error}");
                 }
             }
+            WM_PANEL_LAYOUT if !msg.hwnd.is_null() && msg.hwnd == panel.hwnd => {}
             _ => {
                 // SAFETY: standard dispatch, including internal COM messages.
                 unsafe {
@@ -1863,6 +2114,7 @@ mod tests {
         }
         for message in [
             WM_PANEL_COMMAND,
+            WM_PANEL_LAYOUT,
             WM_APPEARANCE,
             WM_WAKE,
             WM_TIMER,
@@ -1985,6 +2237,19 @@ mod tests {
                 0
             );
             panel.populate(Language::English, 96).unwrap();
+            for target in [panel.hwnd, panel.children[0], panel.children[2]] {
+                assert!(panel.drag_target(target));
+            }
+            for target in panel
+                .buttons
+                .into_iter()
+                .chain([panel.children[1], null_mut()])
+            {
+                assert!(
+                    !panel.drag_target(target),
+                    "interactive controls must never initiate dragging"
+                );
+            }
             let screen = GetDC(null_mut());
             let dc = CreateCompatibleDC(screen);
             let bitmap = CreateCompatibleBitmap(screen, 720, 600);
@@ -2020,18 +2285,22 @@ mod tests {
                 } else {
                     (640 * dpi / 96, 520 * dpi / 96)
                 };
-                let expected = popup_rect(
-                    panel.area,
-                    (panel.anchor.x, panel.anchor.y),
-                    size,
-                    10 * dpi / 96,
-                )
+                let expected = if page == Page::Shortcuts {
+                    centered_rect(panel.area, size)
+                } else {
+                    popup_rect(
+                        panel.area,
+                        (panel.anchor.x, panel.anchor.y),
+                        size,
+                        10 * dpi / 96,
+                    )
+                }
                 .unwrap();
                 let mut actual = Rect::default();
                 assert_ne!(GetWindowRect(panel.hwnd, &mut actual), 0);
                 assert_eq!(
                     actual, expected,
-                    "native placement must follow the shared cursor rule"
+                    "native placement must follow the page's placement policy"
                 );
                 for mode in [Theme::Light, Theme::Dark, Theme::System] {
                     let colors = Palette::for_theme(
@@ -2105,6 +2374,58 @@ mod tests {
                     ));
                 }
             }
+            // A DPI layout refresh must keep a manual position, not recenter or hide.
+            let suggested = Rect {
+                left: 96,
+                top: 120,
+                right: 736,
+                bottom: 640,
+            };
+            SendMessageW(
+                panel.hwnd,
+                0x02e0,
+                144 | (144 << 16),
+                (&suggested as *const Rect) as isize,
+            );
+            assert!(panel.theme.as_ref().unwrap().layout_pending.get());
+            panel.service_layout(false).unwrap();
+            let mut actual = Rect::default();
+            GetWindowRect(panel.hwnd, &mut actual);
+            assert_eq!(
+                actual, suggested,
+                "child layout must not reposition a dragged root"
+            );
+            let capture_before = GetCapture();
+            panel.drag = Some(PanelDrag {
+                origin: Point { x: 40, y: 40 },
+                pressed: Point::default(),
+            });
+            panel.finish_drag(true);
+            assert!(panel.drag.is_none());
+            assert_eq!(
+                GetCapture(),
+                capture_before,
+                "do not release anyone else's capture"
+            );
+            panel.home = Some(HomePlacement {
+                area: panel.area,
+                position: Point { x: 100, y: 80 },
+            });
+            panel.anchor = Point { x: -9999, y: 9999 };
+            panel.show_page(Page::Shortcuts, false).unwrap();
+            GetWindowRect(panel.hwnd, &mut actual);
+            assert_eq!(
+                actual,
+                centered_rect(panel.area, (640, 520)).unwrap(),
+                "every help opening must reset a manual position to the center"
+            );
+            panel.show_page(Page::Home, false).unwrap();
+            GetWindowRect(panel.hwnd, &mut actual);
+            assert_eq!(
+                (actual.left, actual.top),
+                (100, 80),
+                "Back must restore the dragged menu"
+            );
             panel.update_paused(true);
             let mut caption = [0u16; 64];
             let length = GetWindowTextW(panel.buttons[1], caption.as_mut_ptr(), 64) as usize;
