@@ -1,7 +1,5 @@
 //! All FFI and unsafe boundaries live here; COM stays on the message-loop thread.
-use crate::model::{
-    centered_rect, drag_position, grid, neighbor, popup_rect, reconcile, rect_at, Rect,
-};
+use crate::model::{centered_rect, drag_position, grid, neighbor, popup_rect, reconcile, Rect};
 use crate::shortcuts::{
     help_columns, help_rows, Action, ActionSource, Language, BINDINGS, MENU_ACTIONS,
 };
@@ -1103,16 +1101,9 @@ struct PanelWindow {
     page: Page,
     anchor: Point,
     area: Rect,
-    home: Option<HomePlacement>,
     drag: Option<PanelDrag>,
     previous: Option<WindowId>,
     theme: Option<Rc<PanelTheme>>,
-}
-
-#[derive(Clone, Copy)]
-struct HomePlacement {
-    area: Rect,
-    position: Point,
 }
 
 #[derive(Clone, Copy)]
@@ -1457,20 +1448,6 @@ impl PanelWindow {
         self.page = page;
         // SAFETY: move only our own panel; controls remain owned by it.
         unsafe {
-            if page == Page::Home {
-                if let Some(home) = self.home {
-                    self.area = home.area;
-                    SetWindowPos(
-                        self.hwnd,
-                        null_mut(),
-                        home.position.x,
-                        home.position.y,
-                        0,
-                        0,
-                        0x0015,
-                    );
-                }
-            }
             let dpi = GetDpiForWindow(self.hwnd).max(96);
             let scale = |n: i32| (n * dpi as i32 / 96).max(1);
             let size = if page == Page::Home {
@@ -1480,10 +1457,9 @@ impl PanelWindow {
             };
             let rect = match page {
                 Page::Shortcuts => centered_rect(self.area, size),
-                Page::Home => match self.home {
-                    Some(home) => rect_at(self.area, (home.position.x, home.position.y), size),
-                    None => popup_rect(self.area, (self.anchor.x, self.anchor.y), size, scale(10)),
-                },
+                Page::Home => {
+                    popup_rect(self.area, (self.anchor.x, self.anchor.y), size, scale(10))
+                }
             }
             .ok_or("no work area for the panel")?;
             if SetWindowPos(
@@ -1497,15 +1473,6 @@ impl PanelWindow {
             ) == 0
             {
                 return Err(last_error("could not position the panel"));
-            }
-            if page == Page::Home {
-                self.home = Some(HomePlacement {
-                    area: self.area,
-                    position: Point {
-                        x: rect.left,
-                        y: rect.top,
-                    },
-                });
             }
         }
         self.layout(paused)
@@ -1592,6 +1559,25 @@ impl PanelWindow {
         Ok(())
     }
 
+    fn open_home(&mut self, paused: bool) -> Result<(), String> {
+        self.finish_drag(false);
+        let mut cursor = Point::default();
+        // SAFETY: sample the current physical cursor without moving it.
+        if unsafe { GetCursorPos(&mut cursor) } == 0 {
+            return Err(last_error("could not locate the cursor"));
+        }
+        let monitor = unsafe { MonitorFromPoint(cursor, 2) };
+        let area = monitor_area(monitor as isize).ok_or("could not locate the active monitor")?;
+        self.create(area)?;
+        self.area = area;
+        self.anchor = cursor;
+        // SAFETY: move only our panel to the target monitor before querying DPI.
+        unsafe {
+            SetWindowPos(self.hwnd, null_mut(), area.left, area.top, 0, 0, 0x0015);
+        }
+        self.show_page(Page::Home, paused)
+    }
+
     fn toggle(&mut self, desktops: &DesktopManager, paused: bool) -> Result<(), String> {
         // SAFETY: window queries do not transfer ownership or dereference the HWND.
         let foreground = unsafe { GetForegroundWindow() };
@@ -1610,30 +1596,7 @@ impl PanelWindow {
                 }
             }
         }
-        // SAFETY: use physical cursor coordinates in the per-monitor-aware process.
-        let mut cursor = Point::default();
-        if unsafe { GetCursorPos(&mut cursor) } == 0 {
-            return Err(last_error("could not locate the cursor"));
-        }
-        let monitor = unsafe { MonitorFromPoint(cursor, 2) };
-        let area = monitor_area(monitor as isize).ok_or("could not locate the active monitor")?;
-        self.create(area)?;
-        self.area = area;
-        self.anchor = cursor;
-        self.home = None;
-        // SAFETY: move only our hidden panel to the target monitor before querying DPI.
-        unsafe {
-            SetWindowPos(
-                self.hwnd,
-                null_mut(),
-                area.left,
-                area.top,
-                1,
-                1,
-                0x0004 | 0x0010,
-            );
-        }
-        self.show_page(Page::Home, paused)?;
+        self.open_home(paused)?;
         let mut pid = 0;
         unsafe {
             GetWindowThreadProcessId(foreground, &mut pid);
@@ -1660,7 +1623,7 @@ impl PanelWindow {
         }
         if message.wparam == 0x1b {
             if self.page == Page::Shortcuts {
-                if let Err(error) = self.show_page(Page::Home, paused) {
+                if let Err(error) = self.open_home(paused) {
                     eprintln!("Organazio: {error}");
                     self.hide(desktops, true);
                 }
@@ -1773,21 +1736,6 @@ impl PanelWindow {
                     0x0015,
                 );
             }
-            if self.page == Page::Home {
-                let mut rect = Rect::default();
-                if GetWindowRect(self.hwnd, &mut rect) != 0 {
-                    let area =
-                        monitor_area(MonitorFromWindow(self.hwnd, 2) as isize).unwrap_or(self.area);
-                    self.home = Some(HomePlacement {
-                        area,
-                        position: Point {
-                            x: rect.left,
-                            y: rect.top,
-                        },
-                    });
-                    self.area = area;
-                }
-            }
         }
     }
 
@@ -1834,7 +1782,6 @@ impl PanelWindow {
         self.buttons = [null_mut(); 4];
         self.previous = None;
         self.theme = None;
-        self.home = None;
         self.drag = None;
     }
 }
@@ -2040,7 +1987,7 @@ pub fn run() -> Result<(), String> {
             }
             WM_PANEL_COMMAND if !msg.hwnd.is_null() && msg.hwnd == panel.hwnd => {
                 if msg.wparam == BACK_ID {
-                    if let Err(error) = panel.show_page(Page::Home, state.paused) {
+                    if let Err(error) = panel.open_home(state.paused) {
                         eprintln!("Organazio: {error}");
                     }
                 } else if let Some(action) = msg
@@ -2407,10 +2354,6 @@ mod tests {
                 capture_before,
                 "do not release anyone else's capture"
             );
-            panel.home = Some(HomePlacement {
-                area: panel.area,
-                position: Point { x: 100, y: 80 },
-            });
             panel.anchor = Point { x: -9999, y: 9999 };
             panel.show_page(Page::Shortcuts, false).unwrap();
             GetWindowRect(panel.hwnd, &mut actual);
@@ -2419,13 +2362,23 @@ mod tests {
                 centered_rect(panel.area, (640, 520)).unwrap(),
                 "every help opening must reset a manual position to the center"
             );
-            panel.show_page(Page::Home, false).unwrap();
+            panel.open_home(false).unwrap();
             GetWindowRect(panel.hwnd, &mut actual);
             assert_eq!(
-                (actual.left, actual.top),
-                (100, 80),
-                "Back must restore the dragged menu"
+                actual,
+                popup_rect(
+                    panel.area,
+                    (panel.anchor.x, panel.anchor.y),
+                    (
+                        368 * GetDpiForWindow(panel.hwnd).max(96) as i32 / 96,
+                        266 * GetDpiForWindow(panel.hwnd).max(96) as i32 / 96
+                    ),
+                    10 * GetDpiForWindow(panel.hwnd).max(96) as i32 / 96
+                )
+                .unwrap(),
+                "Back must use a freshly sampled cursor instead of the stale anchor"
             );
+            assert_ne!((panel.anchor.x, panel.anchor.y), (-9999, 9999));
             panel.update_paused(true);
             let mut caption = [0u16; 64];
             let length = GetWindowTextW(panel.buttons[1], caption.as_mut_ptr(), 64) as usize;
