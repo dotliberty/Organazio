@@ -5,7 +5,7 @@
 <h1 align="center">Organazio</h1>
 <p align="center">A small native Windows tiling manager. Real Windows desktops. No webview.</p>
 
-**Version 1.1.0.** Written in Rust using Win32, DWM, and the documented `IVirtualDesktopManager` API. One process, no GUI framework, no third-party Rust dependencies, no custom compositor, and no replacement desktop system. Virtual-desktop compatibility still has the limitations described below; a version number is not a stability guarantee.
+**Version 1.2.0.** Written in Rust using Win32, DWM, and the documented `IVirtualDesktopManager` API. One process, no GUI framework, no third-party Rust dependencies, no custom compositor, and no replacement desktop system. Virtual-desktop compatibility still has the limitations described below; a version number is not a stability guarantee.
 
 Organazio arranges eligible windows into an even grid on each monitor of the current native Windows virtual desktop. It provides GlazeWM-style directional controls without hiding windows to imitate workspaces.
 
@@ -23,7 +23,7 @@ The executable is unsigned. Windows may show a SmartScreen warning. Do not disab
 
 | Shortcut | Action |
 |---|---|
-| Alt+H | Toggle the native keyboard-shortcut panel |
+| Alt+H | Toggle the native menu under the cursor |
 | Alt+arrow keys | Focus left / down / up / right |
 | Alt+J/K/L | Focus down / up / right |
 | Alt+Shift+H/J/K/L or Alt+Shift+arrow keys | Swap windows in that direction |
@@ -39,13 +39,17 @@ The executable is unsigned. Windows may show a SmartScreen warning. Do not disab
 
 Bindings are based on the [GlazeWM sample configuration](https://github.com/glzr-io/glazewm/blob/main/resources/assets/sample-config.yaml), but Organazio is not a compatible reimplementation. Alt+F uses native maximization, not fullscreen. Shortcuts are defined in the single `BINDINGS` table in `src/shortcuts.rs`. A registration conflict aborts startup and releases acquired resources.
 
-Version 1.1.0 includes the Alt+H shortcut panel; it is not included in the original v0.1.0 download. Alt+H intentionally replaces the old focus-left alias; Alt+Left still focuses left. The panel shows emoji, shortcuts, and descriptions generated from the same binding registry used for registration. It is a lazily created native Win32 window, not a webview or another process. Repeating Alt+H, pressing Esc, or activating another application dismisses it. Help remains available while management is paused. The Windows user-interface language selects Russian or English automatically; unsupported languages fall back to English. This follows the display language, not the current keyboard layout. Native font rendering may display emoji in monochrome.
+Alt+H opens a small native menu directly below the cursor, on the cursor's monitor. Near an edge it flips above the cursor or shifts inside the work area instead of being clipped. The OpenCode-inspired presentation uses a large monospace **Organazio** wordmark, flat monochrome tiles, and minimal labels. No OpenCode code or artwork is reused.
+
+The three tiles are **Keys**, **Pause / Resume**, and **Exit**. Keys opens the shortcut view in the same panel and visual style. The back arrow or Esc returns to the menu; Esc from the menu, a second Alt+H, or activating another application dismisses the whole panel. Tab, Shift+Tab, Enter, and Space support keyboard operation. Pause updates the existing manager state and the tile label; Exit invokes the same shutdown path as the existing exit hotkey.
+
+Both views reuse one lazily created Win32 tool window and the existing message loop. There is no webview, additional timer, thread, or runtime process. Help remains available on pause. Shortcut rows come from the same binding registry used for registration, with shorter descriptions and no explanatory footer. Language follows the Windows display language: Russian or English, with English fallback. Emoji may render in monochrome. Alt+Left still focuses left; Alt+H no longer does.
 
 ### Automatic appearance
 
 The panel follows the Windows **app** color mode (Settings → Personalization → Colors → Choose your mode), independently of the shell/taskbar mode. It checks the current user's `AppsUseLightTheme` preference when opened and responds to Windows setting, theme, and system-color notifications while alive. No theme polling, additional thread, or change to Windows settings is needed.
 
-Both modes cover the panel background, text, table, column headings, and footer. High Contrast takes priority and uses Windows system colors. A missing, invalid, or unreadable preference also falls back to system colors. Native selection indicators and scrollbars remain Windows-owned. No undocumented dark-mode ordinals or private theme-class names are used.
+Both modes cover the panel background, text, tiles, and shortcut table. High Contrast takes priority and uses Windows system colors. A missing, invalid, or unreadable preference also falls back to system colors. Native selection indicators and scrollbars remain Windows-owned. No undocumented dark-mode ordinals or private theme-class names are used.
 
 ## Behavior
 
@@ -152,15 +156,17 @@ The implementation stays in one package. No plugin engine or unnecessary abstrac
 - `run` owns COM, hooks, hotkeys, the timer, and message dispatch on one thread. WinEvent callbacks only post events; they do not mutate layout state.
 - `Action` and `BINDINGS` in `shortcuts.rs` are the shared source of truth for hotkey registration, dispatch, and help content. Each action owns its emoji and English/Russian description. `help_rows(language)` groups aliases from the registry; the two native Windows desktop shortcuts are explicitly listed as OS-owned.
 - `Language::from_langid` maps the primary language of `GetUserDefaultUILanguage` to Russian or English. Localization is selected when the panel opens, without reading files or calling a service.
-- `HelpWindow::toggle` lazily registers a Win32 class and creates a tool-window panel with a native report-list control, heading, and dismissal hint. It centers on the foreground monitor, scales to that monitor's DPI, caps its size to the work area, and uses the existing message loop. It has no additional timer or thread.
-- `HelpWindow::dismiss_key` handles Escape from any panel child; `hide` restores the previous window only if it is still alive and belongs to the current desktop. Losing activation hides without stealing focus. A DPI change hides the panel so the next opening can lay it out correctly.
+- `PanelWindow::toggle` captures the cursor and monitor, then opens the Home page. `popup_rect` is the pure shared placement rule for both pages: below the original cursor anchor, above it when needed, and clamped to the work area. Font sizing uses the target window's DPI, not the foreground application's monitor.
+- `PanelWindow::show_page` reuses one root HWND, switches visible controls, and lays out either the three Home tiles using the existing `grid` function or the compact shortcut list. Native owner-drawn buttons keep accessible text, focus indicators, and standard keyboard/click behavior.
+- `PanelWindow::dismiss_key` returns from Shortcuts to Home or hides Home on Escape. `hide` restores only a live current-desktop window. Losing activation hides without stealing focus. DPI changes hide the panel; the next opening recalculates geometry.
+- `MENU_ACTIONS` shares the existing `Action` enum. A single `dispatch_action` handles both hotkeys and menu commands, including pause state and shutdown. Owner-draw callbacks only paint or post commands; they do not mutate the manager.
 - The panel is recreated if its existing HWND belongs to another native desktop, rather than relying on undocumented desktop APIs or retaining a tool window on the wrong desktop.
 - `Theme::from_settings` gives High Contrast priority, maps `AppsUseLightTheme` values 0/1 to dark/light, and falls back to system colors for missing or invalid values. `Palette::for_theme` owns reusable RGB colors and remains independent of Win32.
 - `system_appearance` reads the current user's app-color preference with `RegGetValueW` and checks High Contrast using `SystemParametersInfoW`. It never writes registry or system settings.
 - `PanelTheme` owns reusable background/header brushes and interior-mutable palette data shared with native callbacks through a stable `Rc` allocation. The parent HWND's user data is valid until the parent and all children have been destroyed.
-- `HelpWindow::refresh_theme` applies table colors, updates parent/static-control painting, repaints column headings, and requests the documented DWM dark non-client appearance. It runs on open or queued setting/theme notifications, not the layout timer.
+- `PanelWindow::refresh_theme` applies the same palette to both pages and requests the documented DWM dark non-client appearance. It runs on open or queued setting/theme notifications, not the layout timer.
 - `apply_theme` is the shared application path for automatic appearance and the opt-in hidden-window integration test. The test renders both palettes without changing Windows preferences or running the tiling manager.
-- A documented ListView subclass handles header `NM_CUSTOMDRAW`; shared localized column captions are used for both table creation and header painting. This avoids a permanently light native header without replacing the table or introducing a GUI framework. Windows retains native row selection and scrolling.
+- The shortcut list retains native selection and scrolling but hides redundant column headings. The previous header subclass and custom header-paint path are removed. Menu tiles share one owner-draw painter and the existing surface/background brushes.
 - Panel fonts and child windows are reused while open, refreshed on the next opening, and released when the manager exits. Initialization failure reports an error without stopping window management. Our process's windows are already excluded from tiling. The help action is dispatched before paused/desktop-dependent commands.
 - `build.rs` reads the checked-in ICO, validates its directory and bounds, packages its images and group directory into a standard Windows `.res`, and passes it to the linker. It also embeds a small Common Controls v6 manifest so native table controls use the themed Windows implementation. The build remains dependency-free and does not need a resource compiler. The executable currently uses the simplified vector icon; the README uses the owner's separate illustration.
 
