@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/organazio.png" width="240" alt="Organazio: a little dragon climbing out of a window grid">
+  <img src="assets/organazio-readme.png" width="320" alt="Organazio: a little dragon climbing out of a window grid">
 </p>
 
 <h1 align="center">Organazio</h1>
@@ -112,7 +112,8 @@ Organazio/
   build.rs                embed the application icon as a Windows resource
   assets/
     organazio.svg         original editable vector mascot
-    organazio.png         README artwork
+    organazio-readme.png  owner-provided README illustration
+    organazio.png         preview of the executable's vector icon
     organazio.ico         multi-resolution Windows icon
   src/
     main.rs               entry point
@@ -134,7 +135,7 @@ The implementation stays in one package. No plugin engine or unnecessary abstrac
 - `command(Action)` uses the shared grid and neighbor functions. Close sends asynchronous `WM_CLOSE`, never forcibly terminates an application. Pause and exit remain independent of current-window eligibility.
 - `monitor_area` checks work areas at idle without global enumeration.
 - `run` owns COM, hooks, hotkeys, the timer, and message dispatch on one thread. WinEvent callbacks only post events; they do not mutate layout state.
-- `build.rs` reads the checked-in ICO, validates its directory and bounds, packages its images and group directory into a standard Windows `.res`, and passes it to the linker. The build remains dependency-free and does not need a resource compiler. The resource uses the same artwork as the README.
+- `build.rs` reads the checked-in ICO, validates its directory and bounds, packages its images and group directory into a standard Windows `.res`, and passes it to the linker. The build remains dependency-free and does not need a resource compiler. The executable currently uses the simplified vector icon; the README uses the owner's separate illustration.
 
 ### Safety review
 
@@ -158,7 +159,7 @@ Before calling a release stable, test two desktops and two monitors, rapid switc
 
 ## Artwork
 
-The mascot is an original vector drawing of a little anime-inspired dragon emerging from a tiled window grid. SVG is the editable source; PNG and ICO are derived assets. The image generation service was unavailable during preparation, so no successful AI-generated image is claimed.
+The README features the anime-style dragon illustration supplied by the project owner in `assets/organazio-readme.png`. The executable currently uses the simplified original vector drawing in `assets/organazio.svg`; its PNG preview and multi-resolution ICO are separate derived assets.
 
 Prompt for a future, more detailed anime illustration:
 
