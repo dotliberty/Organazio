@@ -1,5 +1,7 @@
 //! All FFI and unsafe boundaries live here; COM stays on the message-loop thread.
-use crate::model::{centered_rect, drag_position, grid, neighbor, popup_rect, reconcile, Rect};
+use crate::model::{
+    centered_rect, drag_position, grid, neighbor, popup_rect, reconcile, GridLayout, Rect,
+};
 use crate::shortcuts::{
     help_columns, help_rows, Action, ActionSource, Language, BINDINGS, MENU_ACTIONS,
 };
@@ -544,25 +546,72 @@ fn snapshot(desktops: &DesktopManager) -> Option<Snapshot> {
     })
 }
 
+#[derive(Default)]
+struct Group {
+    order: Vec<WindowId>,
+    layout: GridLayout,
+}
+
+impl Group {
+    fn reconcile(&mut self, observed: &[WindowId]) {
+        let changed = self.order.len() != observed.len()
+            || self.order.iter().any(|id| !observed.contains(id));
+        reconcile(&mut self.order, observed);
+        if changed {
+            self.layout = GridLayout::new(self.order.len());
+        }
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&WindowId) -> bool) -> bool {
+        let old = self.order.len();
+        self.order.retain(|id| keep(id));
+        if self.order.len() != old {
+            self.layout = GridLayout::new(self.order.len());
+        }
+        !self.order.is_empty()
+    }
+}
+
+struct ResizeSession {
+    id: WindowId,
+    snapshot: Snapshot,
+    monitor: isize,
+    area: Rect,
+    order: Vec<WindowId>,
+    before: Rect,
+}
+
+impl ResizeSession {
+    fn matches(&self, current: &Snapshot, group: &Group) -> bool {
+        self.snapshot == *current
+            && self.order == group.order
+            && current.windows.iter().any(|window| {
+                window.id == self.id && window.monitor == self.monitor && window.area == self.area
+            })
+    }
+}
+
 struct State {
-    orders: BTreeMap<(Guid, isize), Vec<WindowId>>,
+    groups: BTreeMap<(Guid, isize), Group>,
     floating: HashSet<(isize, u32)>,
     pending: Option<Snapshot>,
     applied: Option<Snapshot>,
     paused: bool,
     dragging: Option<isize>,
+    resize: Option<ResizeSession>,
     dirty: bool,
 }
 
 impl State {
     fn new() -> Self {
         Self {
-            orders: BTreeMap::new(),
+            groups: BTreeMap::new(),
             floating: HashSet::new(),
             pending: None,
             applied: None,
             paused: false,
             dragging: None,
+            resize: None,
             dirty: true,
         }
     }
@@ -571,11 +620,102 @@ impl State {
         self.floating.contains(&(id.hwnd, id.pid))
     }
 
+    fn begin_interaction(&mut self, hwnd: isize, desktops: &DesktopManager) {
+        self.dragging = Some(hwnd);
+        self.resize = None;
+        if self.paused || self.dirty {
+            return;
+        }
+        let Some(current) = snapshot(desktops) else {
+            return;
+        };
+        if self.applied.as_ref() != Some(&current) || self.pending.as_ref() != Some(&current) {
+            return;
+        }
+        let Some(window) = current.windows.iter().find(|w| w.id.hwnd == hwnd) else {
+            return;
+        };
+        if self.is_floating(window.id) {
+            return;
+        }
+        let Some(group) = self.groups.get(&(current.desktop, window.monitor)) else {
+            return;
+        };
+        let Some(index) = group.order.iter().position(|&id| id == window.id) else {
+            return;
+        };
+        let Some(before) = visible_bounds(window.id) else {
+            return;
+        };
+        let cells = group.layout.cells(window.area, GAP);
+        let Some(&expected) = cells.get(index) else {
+            return;
+        };
+        if [
+            before.left - expected.left,
+            before.top - expected.top,
+            before.right - expected.right,
+            before.bottom - expected.bottom,
+        ]
+        .iter()
+        .any(|difference| difference.abs() > 2)
+        {
+            return; // Do not learn from a window that rejected the previous layout.
+        }
+        self.resize = Some(ResizeSession {
+            id: window.id,
+            monitor: window.monitor,
+            area: window.area,
+            order: group.order.clone(),
+            before,
+            snapshot: current,
+        });
+    }
+
+    fn finish_interaction(&mut self, hwnd: isize, desktops: &DesktopManager) {
+        if self.dragging != Some(hwnd) {
+            return;
+        }
+        self.dragging = None;
+        let candidate = self.resize.take();
+        self.dirty = true;
+        self.pending = None;
+        let Some(candidate) = candidate else { return };
+        if self.paused || !candidate.id.live() || self.is_floating(candidate.id) {
+            return;
+        }
+        let Some(current) = snapshot(desktops) else {
+            return;
+        };
+        let Some(group) = self.groups.get_mut(&(current.desktop, candidate.monitor)) else {
+            return;
+        };
+        if !candidate.matches(&current, group) {
+            return;
+        }
+        let Some(after) = visible_bounds(candidate.id) else {
+            return;
+        };
+        let Some(index) = group.order.iter().position(|&id| id == candidate.id) else {
+            return;
+        };
+        group
+            .layout
+            .resize(candidate.area, index, candidate.before, after, GAP);
+    }
+
     fn refresh(&mut self, desktops: &DesktopManager) {
+        if self.resize.as_ref().is_some_and(|candidate| {
+            desktops.current() != Some(candidate.snapshot.desktop)
+                || monitor_area(candidate.monitor) != Some(candidate.area)
+        }) {
+            self.resize = None;
+        }
         if let Some(hwnd) = self.dragging {
             // SAFETY: check whether the window being dragged still exists.
             if unsafe { IsWindow(hwnd as Hwnd) } == 0 {
                 self.dragging = None;
+                self.resize = None;
             }
         }
         if self.paused || self.dragging.is_some() {
@@ -609,10 +749,7 @@ impl State {
         self.floating
             .retain(|&(hwnd, pid)| WindowId { hwnd, pid }.live());
         // Preserve other desktops' order without accumulating dead handles.
-        self.orders.retain(|_, order| {
-            order.retain(|id| id.live());
-            !order.is_empty()
-        });
+        self.groups.retain(|_, group| group.retain(|id| id.live()));
         let mut groups: BTreeMap<isize, (Rect, Vec<WindowId>)> = BTreeMap::new();
         for window in &current.windows {
             if !self.is_floating(window.id) {
@@ -624,19 +761,19 @@ impl State {
             }
         }
         // Remove stale groups only on the current desktop.
-        self.orders.retain(|&(desktop, monitor), _| {
+        self.groups.retain(|&(desktop, monitor), _| {
             desktop != current.desktop || groups.contains_key(&monitor)
         });
         let mut success = true;
         for (&monitor, (area, observed)) in &groups {
-            let order = self.orders.entry((current.desktop, monitor)).or_default();
-            reconcile(order, observed);
-            let cells = grid(*area, order.len(), GAP);
-            if cells.len() != order.len() {
+            let group = self.groups.entry((current.desktop, monitor)).or_default();
+            group.reconcile(observed);
+            let cells = group.layout.cells(*area, GAP);
+            if cells.len() != group.order.len() {
                 success = false;
                 continue;
             }
-            for (&id, cell) in order.iter().zip(cells) {
+            for (&id, cell) in group.order.iter().zip(cells) {
                 if desktops.current() != Some(current.desktop)
                     || desktops.contains(id.handle()) != Some(true)
                 {
@@ -654,6 +791,7 @@ impl State {
     fn command(&mut self, action: Action, desktops: &DesktopManager) {
         if matches!(action, Action::TogglePause) {
             self.paused = !self.paused;
+            self.resize = None;
             eprintln!(
                 "Organazio: {}",
                 if self.paused {
@@ -722,10 +860,10 @@ impl State {
             self.dirty = true;
             return;
         }
-        let Some(order) = self.orders.get_mut(&(current.desktop, window.monitor)) else {
+        let Some(group) = self.groups.get_mut(&(current.desktop, window.monitor)) else {
             return;
         };
-        let Some(index) = order.iter().position(|&id| id == window.id) else {
+        let Some(index) = group.order.iter().position(|&id| id == window.id) else {
             return;
         };
         let (direction, swap) = match action {
@@ -733,25 +871,42 @@ impl State {
             Action::Swap(direction) => (direction, true),
             _ => return,
         };
-        let cells = grid(window.area, order.len(), GAP);
+        let cells = group.layout.cells(window.area, GAP);
         let Some(target) = neighbor(&cells, index, direction) else {
             return;
         };
         if !swap {
             if desktops.current() == Some(current.desktop)
-                && desktops.contains(order[target].handle()) == Some(true)
-                && order[target].live()
+                && desktops.contains(group.order[target].handle()) == Some(true)
+                && group.order[target].live()
             {
                 // SAFETY: a live current-desktop window; Windows restrictions are respected.
-                if unsafe { SetForegroundWindow(order[target].handle()) } == 0 {
+                if unsafe { SetForegroundWindow(group.order[target].handle()) } == 0 {
                     eprintln!("Organazio: Windows rejected the focus request");
                 }
             }
         } else {
-            order.swap(index, target);
+            group.order.swap(index, target);
             self.dirty = true;
         }
     }
+}
+
+fn visible_bounds(id: WindowId) -> Option<Rect> {
+    if !id.live() {
+        return None;
+    }
+    let mut rect = Rect::default();
+    // SAFETY: a validated HWND and correctly sized writable DWM RECT.
+    let result = unsafe {
+        DwmGetWindowAttribute(
+            id.handle(),
+            9,
+            (&mut rect as *mut Rect).cast(),
+            size_of::<Rect>() as u32,
+        )
+    };
+    (result >= 0 && rect.width() > 0 && rect.height() > 0).then_some(rect)
 }
 
 fn position(id: WindowId, cell: Rect) -> bool {
@@ -764,15 +919,10 @@ fn position(id: WindowId, cell: Rect) -> bool {
             return false;
         }
         let mut outer = Rect::default();
-        let mut visible = Rect::default();
-        if GetWindowRect(id.handle(), &mut outer) == 0
-            || DwmGetWindowAttribute(
-                id.handle(),
-                9,
-                (&mut visible as *mut Rect).cast(),
-                size_of::<Rect>() as u32,
-            ) < 0
-        {
+        let Some(visible) = visible_bounds(id) else {
+            return false;
+        };
+        if GetWindowRect(id.handle(), &mut outer) == 0 {
             return false;
         }
         if visible == cell {
@@ -2075,17 +2225,37 @@ pub fn run() -> Result<(), String> {
             }
             WM_WAKE => {
                 match msg.wparam as u32 {
-                    0x000a => state.dragging = Some(msg.lparam),
-                    0x000b => state.dragging = None,
+                    0x000a => state.begin_interaction(msg.lparam, &desktops),
+                    0x000b => state.finish_interaction(msg.lparam, &desktops),
                     0x8001 => {
                         state.floating.retain(|&(hwnd, _)| hwnd != msg.lparam);
-                        state.orders.retain(|_, order| {
-                            order.retain(|id| id.hwnd != msg.lparam);
-                            !order.is_empty()
-                        });
+                        state
+                            .groups
+                            .retain(|_, group| group.retain(|id| id.hwnd != msg.lparam));
+                        if state
+                            .resize
+                            .as_ref()
+                            .is_some_and(|candidate| candidate.id.hwnd == msg.lparam)
+                        {
+                            state.resize = None;
+                        }
                         if state.dragging == Some(msg.lparam) {
                             state.dragging = None;
                         }
+                    }
+                    0x0016 => state.resize = None,
+                    0x800b
+                        if state.resize.as_ref().is_some_and(|candidate| {
+                            // SAFETY: read-only eligibility checks do not change the target.
+                            unsafe {
+                                IsZoomed(candidate.id.handle()) != 0
+                                    || IsIconic(candidate.id.handle()) != 0
+                                    || MonitorFromWindow(candidate.id.handle(), 2) as isize
+                                        != candidate.monitor
+                            }
+                        }) =>
+                    {
+                        state.resize = None;
                     }
                     _ => {}
                 }
@@ -2118,6 +2288,92 @@ pub fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_membership_resets_proportions_but_reordering_and_swaps_do_not() {
+        let ids = [WindowId { hwnd: 1, pid: 7 }, WindowId { hwnd: 2, pid: 7 }];
+        let area = Rect {
+            left: 0,
+            top: 0,
+            right: 1200,
+            bottom: 800,
+        };
+        let mut group = Group::default();
+        group.reconcile(&ids);
+        let before = group.layout.cells(area, GAP)[0];
+        group.layout.resize(
+            area,
+            0,
+            before,
+            Rect {
+                right: before.right + 100,
+                ..before
+            },
+            GAP,
+        );
+        let adapted = group.layout.clone();
+        group.reconcile(&[ids[1], ids[0]]);
+        assert_eq!(group.order, ids);
+        assert_eq!(group.layout, adapted);
+        group.order.swap(0, 1);
+        group.reconcile(&ids);
+        assert_eq!(group.layout, adapted);
+        group.reconcile(&[ids[1], WindowId { hwnd: 3, pid: 7 }]);
+        assert_eq!(group.layout, GridLayout::new(2));
+        assert!(group.retain(|id| id.hwnd == 3));
+        assert_eq!(group.layout, GridLayout::new(1));
+        assert!(!group.retain(|_| false));
+    }
+
+    #[test]
+    fn resize_context_rejects_desktop_monitor_membership_pid_and_order_changes() {
+        let id = WindowId { hwnd: 1, pid: 7 };
+        let area = Rect {
+            left: 0,
+            top: 0,
+            right: 1200,
+            bottom: 800,
+        };
+        let current = Snapshot {
+            desktop: Guid {
+                a: 1,
+                ..Guid::default()
+            },
+            windows: vec![Observed {
+                id,
+                monitor: 10,
+                area,
+            }],
+        };
+        let candidate = ResizeSession {
+            id,
+            monitor: 10,
+            area,
+            order: vec![id],
+            before: area,
+            snapshot: current.clone(),
+        };
+        let mut group = Group::default();
+        group.reconcile(&[id]);
+        assert!(candidate.matches(&current, &group));
+        let mut other = current.clone();
+        other.desktop.a = 2;
+        assert!(!candidate.matches(&other, &group));
+        other = current.clone();
+        other.windows[0].monitor = 11;
+        assert!(!candidate.matches(&other, &group));
+        other = current.clone();
+        other.windows[0].area.right += 1;
+        assert!(!candidate.matches(&other, &group));
+        other = current.clone();
+        other.windows[0].id.pid = 8;
+        assert!(!candidate.matches(&other, &group));
+        other = current.clone();
+        other.windows.clear();
+        assert!(!candidate.matches(&other, &group));
+        group.order.clear();
+        assert!(!candidate.matches(&current, &group));
+    }
 
     #[test]
     fn dialog_navigation_must_not_consume_application_commands() {

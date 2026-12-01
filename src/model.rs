@@ -36,41 +36,162 @@ pub enum Direction {
 
 /// Equal-height rows; an incomplete last row fills the available width.
 pub fn grid(area: Rect, count: usize, gap: i32) -> Vec<Rect> {
-    if count == 0 || area.width() <= 0 || area.height() <= 0 {
+    GridLayout::new(count).cells(area, gap)
+}
+
+/// Slot proportions, independent of HWNDs and absolute monitor coordinates.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GridLayout {
+    rows: Vec<u32>,
+    columns: Vec<Vec<u32>>,
+}
+
+fn partitions(length: i32, weights: &[u32]) -> Vec<i32> {
+    if length <= 0 || weights.is_empty() || weights.contains(&0) {
         return Vec::new();
     }
-    let mut cols = 1usize;
-    while cols.saturating_mul(cols) < count {
-        cols += 1;
-    }
-    let rows = count.div_ceil(cols);
-    // Reject impossible density rather than creating zero-sized or negative windows.
-    if cols > area.width() as usize || rows > area.height() as usize {
-        return Vec::new();
-    }
-    let gap = gap.max(0).min(
-        (area.width() / cols as i32)
-            .min(area.height() / rows as i32)
-            .saturating_sub(1)
-            / 2,
-    );
-    (0..count)
-        .map(|index| {
-            let row = index / cols;
-            let col = index % cols;
-            let in_row = cols.min(count - row * cols);
-            let x =
-                |n: usize| area.left + (i64::from(area.width()) * n as i64 / in_row as i64) as i32;
-            let y =
-                |n: usize| area.top + (i64::from(area.height()) * n as i64 / rows as i64) as i32;
-            Rect {
-                left: x(col) + gap,
-                right: x(col + 1) - gap,
-                top: y(row) + gap,
-                bottom: y(row + 1) - gap,
-            }
-        })
+    let total: u64 = weights.iter().map(|&w| u64::from(w)).sum();
+    let mut sum = 0u64;
+    std::iter::once(0)
+        .chain(weights.iter().map(|&weight| {
+            sum += u64::from(weight);
+            (i128::from(length) * i128::from(sum) / i128::from(total)) as i32
+        }))
         .collect()
+}
+
+impl GridLayout {
+    pub fn new(count: usize) -> Self {
+        if count == 0 {
+            return Self::default();
+        }
+        let mut cols = 1usize;
+        while cols.saturating_mul(cols) < count {
+            cols += 1;
+        }
+        let rows = count.div_ceil(cols);
+        Self {
+            rows: vec![1; rows],
+            columns: (0..rows)
+                .map(|row| vec![1; cols.min(count - row * cols)])
+                .collect(),
+        }
+    }
+
+    fn gap(&self, area: Rect, requested: i32) -> Option<i32> {
+        if area.width() <= 0 || area.height() <= 0 || self.rows.is_empty() {
+            return None;
+        }
+        let minimum = partitions(area.height(), &self.rows)
+            .windows(2)
+            .map(|p| p[1] - p[0])
+            .chain(self.columns.iter().flat_map(|row| {
+                partitions(area.width(), row)
+                    .windows(2)
+                    .map(|p| p[1] - p[0])
+                    .collect::<Vec<_>>()
+            }))
+            .min()?;
+        (minimum > 0).then(|| requested.max(0).min((minimum - 1) / 2))
+    }
+
+    pub fn cells(&self, area: Rect, gap: i32) -> Vec<Rect> {
+        let Some(gap) = self.gap(area, gap) else {
+            return Vec::new();
+        };
+        let y = partitions(area.height(), &self.rows);
+        self.columns
+            .iter()
+            .enumerate()
+            .flat_map(|(row, weights)| {
+                partitions(area.width(), weights)
+                    .windows(2)
+                    .map(|x| Rect {
+                        left: area.left + x[0] + gap,
+                        right: area.left + x[1] - gap,
+                        top: area.top + y[row] + gap,
+                        bottom: area.top + y[row + 1] - gap,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// Adopt internal seams only; translation and external edges change nothing.
+    pub fn resize(
+        &mut self,
+        area: Rect,
+        index: usize,
+        before: Rect,
+        after: Rect,
+        gap: i32,
+    ) -> bool {
+        if before.width() <= 0 || before.height() <= 0 || after.width() <= 0 || after.height() <= 0
+        {
+            return false;
+        }
+        let Some(gap) = self.gap(area, gap) else {
+            return false;
+        };
+        let mut remaining = index;
+        let Some(row) = self.columns.iter().position(|columns| {
+            if remaining < columns.len() {
+                true
+            } else {
+                remaining -= columns.len();
+                false
+            }
+        }) else {
+            return false;
+        };
+        let mut changed = false;
+        if (i64::from(after.width()) - i64::from(before.width())).abs() > 1 {
+            let left = i64::from(after.left) - i64::from(before.left);
+            let right = i64::from(after.right) - i64::from(before.right);
+            let (seam, delta) = if left.abs() > right.abs() {
+                (remaining, left)
+            } else {
+                (remaining + 1, right)
+            };
+            changed |= move_seam(&mut self.columns[row], area.width(), seam, delta, gap);
+        }
+        if (i64::from(after.height()) - i64::from(before.height())).abs() > 1 {
+            let top = i64::from(after.top) - i64::from(before.top);
+            let bottom = i64::from(after.bottom) - i64::from(before.bottom);
+            let (seam, delta) = if top.abs() > bottom.abs() {
+                (row, top)
+            } else {
+                (row + 1, bottom)
+            };
+            changed |= move_seam(&mut self.rows, area.height(), seam, delta, gap);
+        }
+        changed
+    }
+}
+
+fn move_seam(weights: &mut Vec<u32>, length: i32, seam: usize, delta: i64, gap: i32) -> bool {
+    if seam == 0 || seam >= weights.len() || delta == 0 {
+        return false;
+    }
+    let mut bounds = partitions(length, weights);
+    if bounds.is_empty() {
+        return false;
+    }
+    let pair = bounds[seam + 1] - bounds[seam - 1];
+    let minimum = (64i64 + 2 * i64::from(gap)).min(i64::from(pair / 2));
+    if minimum <= 2 * i64::from(gap) {
+        return false;
+    }
+    let position = (i64::from(bounds[seam]) + delta).clamp(
+        i64::from(bounds[seam - 1]) + minimum,
+        i64::from(bounds[seam + 1]) - minimum,
+    ) as i32;
+    if position == bounds[seam] {
+        return false;
+    }
+    bounds[seam] = position;
+    *weights = bounds.windows(2).map(|p| (p[1] - p[0]) as u32).collect();
+    true
 }
 
 pub fn neighbor(rects: &[Rect], index: usize, direction: Direction) -> Option<usize> {
@@ -164,6 +285,208 @@ mod tests {
         right: 0,
         bottom: 1080,
     };
+
+    #[test]
+    fn resizing_horizontal_seams_transfers_space_between_neighbors() {
+        let mut layout = GridLayout::new(2);
+        let before = layout.cells(AREA, 8);
+        let mut after = before[0];
+        after.right += 240;
+        assert!(layout.resize(AREA, 0, before[0], after, 8));
+        let cells = layout.cells(AREA, 8);
+        assert_eq!(cells[0].right, before[0].right + 240);
+        assert_eq!(cells[1].left, before[1].left + 240);
+        assert_eq!(cells[1].left - cells[0].right, 16);
+        let mut after = cells[1];
+        after.left -= 120;
+        assert!(layout.resize(AREA, 1, cells[1], after, 8));
+        assert_eq!(layout.cells(AREA, 8)[0].right, before[0].right + 120);
+    }
+
+    #[test]
+    fn corner_resize_changes_one_row_of_columns_and_all_row_heights() {
+        let mut layout = GridLayout::new(4);
+        let before = layout.cells(AREA, 8);
+        let mut after = before[0];
+        after.right += 180;
+        after.bottom += 100;
+        assert!(layout.resize(AREA, 0, before[0], after, 8));
+        let cells = layout.cells(AREA, 8);
+        assert_eq!(cells[0].right, after.right);
+        assert_eq!(cells[1].bottom, after.bottom);
+        assert_eq!(cells[2].top, before[2].top + 100);
+        assert_eq!(cells[2].right, before[2].right);
+        let mut after = cells[2];
+        after.top -= 60;
+        assert!(layout.resize(AREA, 2, cells[2], after, 8));
+        assert_eq!(layout.cells(AREA, 8)[0].bottom, before[0].bottom + 40);
+    }
+
+    #[test]
+    fn all_four_internal_corners_preserve_the_requested_visible_bounds() {
+        for left in [false, true] {
+            for top in [false, true] {
+                let mut layout = GridLayout::new(9);
+                let before = layout.cells(AREA, 8)[4];
+                let mut after = before;
+                if left {
+                    after.left -= 40;
+                } else {
+                    after.right += 40;
+                }
+                if top {
+                    after.top -= 30;
+                } else {
+                    after.bottom += 30;
+                }
+                assert!(layout.resize(AREA, 4, before, after, 8));
+                let cells = layout.cells(AREA, 8);
+                assert_eq!(cells[4], after);
+                assert!(neighbor(&cells, 4, Direction::Left).is_some());
+                assert!(neighbor(&cells, 4, Direction::Down).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn movement_unchanged_size_and_external_edges_do_not_train_proportions() {
+        let mut layout = GridLayout::new(4);
+        let original = layout.clone();
+        let cells = layout.cells(AREA, 8);
+        let before = cells[0];
+        let moved = Rect {
+            left: before.left + 400,
+            right: before.right + 400,
+            top: before.top + 300,
+            bottom: before.bottom + 300,
+        };
+        assert!(!layout.resize(AREA, 0, before, moved, 8));
+        assert!(!layout.resize(AREA, 0, before, before, 8));
+        let external = Rect {
+            left: before.left - 100,
+            top: before.top - 100,
+            ..before
+        };
+        assert!(!layout.resize(AREA, 0, before, external, 8));
+        let last = cells[3];
+        assert!(!layout.resize(
+            AREA,
+            3,
+            last,
+            Rect {
+                right: last.right + 200,
+                bottom: last.bottom + 200,
+                ..last
+            },
+            8
+        ));
+        assert!(!layout.resize(AREA, 99, before, moved, 8));
+        assert!(!layout.resize(Rect::default(), 0, before, moved, 8));
+        assert!(!layout.resize(AREA, 0, before, Rect::default(), 8));
+        assert_eq!(layout, original);
+    }
+
+    #[test]
+    fn seam_clamping_keeps_neighbors_usable_and_proportions_scale() {
+        let mut layout = GridLayout::new(2);
+        let before = layout.cells(AREA, 8)[0];
+        assert!(layout.resize(
+            AREA,
+            0,
+            before,
+            Rect {
+                right: before.right + 100_000,
+                ..before
+            },
+            8
+        ));
+        let cells = layout.cells(AREA, 8);
+        assert_eq!(cells[1].width(), 64);
+        let doubled = layout.cells(
+            Rect {
+                left: -3840,
+                top: 0,
+                right: 0,
+                bottom: 2160,
+            },
+            8,
+        );
+        assert_eq!(doubled[1].width() + 16, 2 * (cells[1].width() + 16));
+        let tiny = layout.cells(
+            Rect {
+                left: 0,
+                top: 0,
+                right: 10,
+                bottom: 10,
+            },
+            8,
+        );
+        assert!(tiny
+            .iter()
+            .all(|cell| cell.width() > 0 && cell.height() > 0));
+        assert!(layout.resize(
+            AREA,
+            0,
+            cells[0],
+            Rect {
+                right: cells[0].left + 1,
+                ..cells[0]
+            },
+            8
+        ));
+        assert_eq!(layout.cells(AREA, 8)[0].width(), 64);
+    }
+
+    #[test]
+    fn adapted_grids_remain_inside_work_area_without_overlaps() {
+        for count in 2..40 {
+            let mut layout = GridLayout::new(count);
+            for index in 0..count {
+                for delta in [-100_000, -100, 200, 100_000] {
+                    let before = layout.cells(AREA, 8)[index];
+                    let after = Rect {
+                        right: before.right + delta,
+                        bottom: before.bottom + delta,
+                        ..before
+                    };
+                    layout.resize(AREA, index, before, after, 8);
+                    let cells = layout.cells(AREA, 8);
+                    assert_eq!(cells.len(), count);
+                    for (i, a) in cells.iter().enumerate() {
+                        assert!(a.width() > 0 && a.height() > 0);
+                        assert!(a.left >= AREA.left && a.right <= AREA.right);
+                        assert!(a.top >= AREA.top && a.bottom <= AREA.bottom);
+                        for b in &cells[i + 1..] {
+                            assert!(
+                                a.right <= b.left
+                                    || b.right <= a.left
+                                    || a.bottom <= b.top
+                                    || b.bottom <= a.top
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_rows_resize_independently_and_preserve_full_width() {
+        let mut layout = GridLayout::new(5);
+        let cells = layout.cells(AREA, 8);
+        let after = Rect {
+            right: cells[3].right + 120,
+            ..cells[3]
+        };
+        assert!(layout.resize(AREA, 3, cells[3], after, 8));
+        let resized = layout.cells(AREA, 8);
+        assert_eq!(&resized[..3], &cells[..3]);
+        assert_eq!(resized[3].left, AREA.left + 8);
+        assert_eq!(resized[4].right, AREA.right - 8);
+        assert_eq!(resized[3].right, after.right);
+        assert!(GridLayout::default().cells(AREA, 8).is_empty());
+        assert!(layout.cells(Rect::default(), 8).is_empty());
+    }
 
     #[test]
     fn grid_stays_inside_work_area_without_overlaps() {
