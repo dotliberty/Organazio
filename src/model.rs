@@ -496,6 +496,41 @@ pub fn floating_rect(work: Rect, current: Rect) -> Option<Rect> {
     )
 }
 
+#[derive(Default)]
+pub struct StartupGate {
+    since: Option<u64>,
+    previous: Option<u64>,
+}
+
+impl StartupGate {
+    /// Секунда успешных проверок; разрыв наблюдений не считается успехом.
+    pub fn observe(&mut self, now_ms: u64, successful: bool) -> bool {
+        let interrupted = self
+            .previous
+            .is_some_and(|last| now_ms < last || now_ms - last > 500);
+        self.previous = Some(now_ms);
+        if !successful || interrupted {
+            self.since = None;
+        }
+        if !successful {
+            return false;
+        }
+        let since = *self.since.get_or_insert(now_ms);
+        now_ms.saturating_sub(since) >= 1000
+    }
+}
+
+pub fn bounds_match(expected: Rect, actual: Rect) -> bool {
+    [
+        (expected.left, actual.left),
+        (expected.top, actual.top),
+        (expected.right, actual.right),
+        (expected.bottom, actual.bottom),
+    ]
+    .iter()
+    .all(|&(a, b)| (i64::from(a) - i64::from(b)).abs() <= 2)
+}
+
 /// Fit a window at a requested position without leaving the work area.
 pub fn rect_at(work: Rect, position: (i32, i32), size: (i32, i32)) -> Option<Rect> {
     if work.width() <= 0 || work.height() <= 0 || size.0 <= 0 || size.1 <= 0 {
@@ -552,6 +587,51 @@ pub fn drag_position(origin: (i32, i32), pressed: (i32, i32), cursor: (i32, i32)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_waits_for_a_full_second_and_resets_on_failure_or_missing_checks() {
+        let mut gate = StartupGate::default();
+        for now in [0, 250, 500, 750, 999] {
+            assert!(!gate.observe(now, true));
+        }
+        assert!(gate.observe(1000, true));
+        assert!(!gate.observe(1100, false));
+        for now in [1200, 1450, 1700, 1950, 2199] {
+            assert!(!gate.observe(now, true));
+        }
+        assert!(gate.observe(2200, true));
+        assert!(
+            !gate.observe(3200, true),
+            "long gaps do not prove continuous success"
+        );
+        assert!(
+            !gate.observe(100, true),
+            "a backwards clock cannot confirm readiness"
+        );
+    }
+
+    #[test]
+    fn startup_bounds_require_all_four_edges_within_two_pixels() {
+        let expected = Rect {
+            left: -1000,
+            top: -200,
+            right: -400,
+            bottom: 600,
+        };
+        assert!(bounds_match(expected, expected));
+        for delta in [-3i32, -2, 2, 3] {
+            for edge in 0..4 {
+                let mut actual = expected;
+                match edge {
+                    0 => actual.left += delta,
+                    1 => actual.top += delta,
+                    2 => actual.right += delta,
+                    _ => actual.bottom += delta,
+                }
+                assert_eq!(bounds_match(expected, actual), delta.abs() <= 2);
+            }
+        }
+    }
 
     #[test]
     fn screenshot_resize_keeps_lower_window_bottom_left_and_browser_full_height_right() {

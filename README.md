@@ -5,7 +5,7 @@
 <h1 align="center">Organazio</h1>
 <p align="center">A small native Windows tiling manager. Real Windows desktops. No webview.</p>
 
-**Версия 1.3.2.** Программа написана на Rust с Win32, DWM и документированным `IVirtualDesktopManager`. Один процесс, без GUI-фреймворка, сторонних Rust-зависимостей, собственного композитора или замены рабочих столов. Номер версии не гарантирует стабильность; ограничения совместимости приведены ниже.
+**Локальная версия 1.3.3; опубликованный релиз — 1.3.2.** Программа написана на Rust с Win32, DWM и документированным `IVirtualDesktopManager`. Один процесс, без GUI-фреймворка, сторонних Rust-зависимостей, собственного композитора или замены рабочих столов. Номер версии не гарантирует стабильность; ограничения совместимости приведены ниже.
 
 Organazio arranges eligible windows into an initially even grid on each monitor of the current native Windows virtual desktop. Version 1.3 adds manual resize proportions. It provides GlazeWM-style directional controls without hiding windows to imitate workspaces.
 
@@ -39,15 +39,15 @@ The executable is unsigned. Windows may show a SmartScreen warning. Do not disab
 
 Bindings are based on the [GlazeWM sample configuration](https://github.com/glzr-io/glazewm/blob/main/resources/assets/sample-config.yaml), but Organazio is not a compatible reimplementation. Alt+F uses native maximization, not fullscreen. Shortcuts are defined in the single `BINDINGS` table in `src/shortcuts.rs`. A registration conflict aborts startup and releases acquired resources.
 
-Alt+H opens a small native menu with its **center at the current cursor**, on the cursor's monitor. Near an edge it shifts inside the work area instead of being clipped. Back and Escape from help use the same placement. The OpenCode CLI-inspired presentation uses an original lowercase block-letter **organazio** wordmark, flat monochrome tiles, and Consolas terminal typography for labels and shortcut rows. Emoji remain separate native glyphs. No OpenCode code or artwork is reused; the README illustration and executable icon are unchanged.
+Alt+H открывает отдельное нативное меню с центром у курсора; у края монитора оно сдвигается внутрь рабочей области. В 1.3.3 оформление следует предоставленным образцам: собственный блочный wordmark **organazio**, крупные контурные кнопки, монохромные линейные значки, Segoe UI для подписей и Consolas для сочетаний. Размеры 640×400 логических пикселей у меню и 1100×720 у справки уменьшаются при нехватке рабочей области. Нет затемнения экрана, фоновой имитации приложений, размытия или анимации. Иллюстрация README и иконка EXE не меняются.
 
-Главное меню содержит плитки **Клавиши**, **Пауза / Продолжить** и **Выход**: две колонки и широкую последнюю плитку. **Крестик × справа сверху на обеих страницах закрывает только панель**, не Organazio. Для завершения программы служит плитка «Выход» или Alt+Shift+E. Клавиши открываются по центру рабочей области текущего монитора меню; Back и Esc возвращают в меню у текущего курсора. Esc из меню, повторное Alt+H или активация другого приложения скрывают панель. Клавиатурная навигация Tab, Shift+Tab, Enter и Space сохраняется.
+Главное меню содержит **Клавиши** и **Паузу / Продолжить** рядом; отдельная кнопка **Выход** той же ширины расположена по центру ниже. **Крестик × справа сверху на обеих страницах закрывает только панель**, не Organazio. Для завершения программы служит кнопка «Выход» или Alt+Shift+E. Справка открывается по центру текущего монитора меню и содержит четыре раздела с сочетаниями в рамках. Back и Esc возвращают в меню у текущего курсора. Esc из меню, повторное Alt+H или активация другого приложения скрывают панель. Подсказка Esc отражает действие текущей страницы: «Закрыть» или «Назад». Tab, Shift+Tab, Enter и Space обслуживаются нативными кнопками.
 
 Clicking Pause / Resume dismisses the menu immediately before running the action, even if the pointer stays on the button. There is no timer, hover condition, or intentional delay. Keys and Back navigate without dismissing the panel; Exit dismisses it and shuts down. Using the global pause hotkey does not automatically dismiss an open panel.
 
 Drag either view with the left mouse button on its background, wordmark, or small footer hint. Buttons and the entire shortcut table retain their normal input behavior and never start a drag. Dragging uses capture only while the button is held; release, Escape, cancellation, or losing capture ends it. Escape during a drag cancels movement rather than navigating. Both Back and Escape from the shortcut page open the menu at the **current cursor**, just like a fresh Alt+H invocation; no old menu position is restored.
 
-Both views reuse one lazily created Win32 tool window and the existing message loop. There is no webview, additional timer, thread, or runtime process. Help remains available on pause. Shortcut rows come from the same binding registry used for registration, with shorter descriptions and no explanatory footer. Language follows the Windows display language: Russian or English, with English fallback. Emoji may render in monochrome. Alt+Left still focuses left; Alt+H no longer does.
+Обе страницы используют одно переиспользуемое Win32 tool-окно поверх обычных и плавающих окон. Справка остаётся доступной на паузе; все сочетания берутся из того же реестра, что регистрация горячих клавиш. Полный текст четырёх разделов хранится в доступной нативной подписи справки; прежнего ListView, выбора строк и прокрутки больше нет. Язык следует языку Windows: русский или английский с английским fallback. Нет webview, дополнительного таймера, потока или процесса.
 
 ### Automatic appearance
 
@@ -100,6 +100,10 @@ Alt+Shift+Space выводит окно из сетки на штатный Wind
 При обычном завершении Organazio запрашивает восстановление исходного слоя всех живых учтённых плавающих окон, не меняя их размеров. При отказе Windows восстановление не гарантировано; ошибка выводится в диагностику. Принудительное завершение процесса или сбой не выполняют обычную очистку. Исходно topmost-приложения остаются такими. Другие topmost-окна и системные интерфейсы могут находиться выше; безопасный рабочий стол Windows не затрагивается.
 
 ## Startup
+
+При запуске 1.3.3 в центре рабочей области монитора под курсором появляется небольшой непрозрачный логотип поверх окон. Он не активируется, не перехватывает мышь и не входит в сетку. Логотип исчезает только после непрерывной секунды успешных наблюдений раскладки на существующем таймере: снимок и группа должны быть стабильны, а фактические DWM-границы каждого плиточного окна совпадать с целевыми в пределах двух пикселей. Принятая асинхронная команда перемещения сама по себе не считается успехом.
+
+Ошибка, пауза, жест изменения размера, изменение контекста или пропуск проверок дольше 500 мс начинают подтверждение заново. Проверки прекращаются после первого успешного закрытия логотипа. При постоянном отказе размера или неизвестном рабочем столе логотип не исчезает по тайм-ауту; можно исправить состояние, вывести проблемное окно из сетки или завершить Organazio через Alt+Shift+E. При нормальном выходе или ошибке инициализации стартовое окно освобождается. Это не гарантия совместимости с произвольным приложением.
 
 Organazio never installs itself automatically. To launch it after signing in, use `Win+R` → `shell:startup` and create an `Organazio.lnk` shortcut to the extracted executable. This runs as the current user, not as a service.
 
@@ -208,7 +212,7 @@ The implementation stays in one package. No plugin engine or unnecessary abstrac
 
 Проверка проектирования: один поток, существующие хуки и один таймер сохраняются; во время жеста интервал таймера 33 мс, вне жеста 250 мс. События собственных перемещений лишь помечают состояние, но не запускают рекурсивную раскладку. Проверки HWND/PID, рабочего стола, монитора, рабочей области и состава/порядка группы обязательны; неоднозначный контекст отменяет обучение. Обычное перемещение не меняет веса. Предпросмотр не переносит исходный снимок и не обучается на соседях. Минимальные размеры приложений остаются ограничением. Тесты не управляют живыми окнами пользователя; установка и публикация не входят в эту правку.
 
-- `grid(area, count, gap) -> Vec<Rect>` creates equal initial proportions through `GridLayout::new(count).cells(area, gap)`. The UI continues to use this helper; managed groups retain their own `GridLayout`.
+- `grid(area, count, gap) -> Vec<Rect>` создаёт начальные равные пропорции через `GridLayout::new(count).cells(area, gap)`; управляемые группы сохраняют собственный `GridLayout`. Макет интерфейса 1.3.3 отделён от геометрии плиточных окон.
 - `GridLayout::cells(area, gap)` deterministically partitions rows and each row's columns using integer weights, fills incomplete final rows, clamps gaps, and rejects impossible density. Focus, swap, and layout application all use these same cells.
 - `GridLayout::resize(area, index, before, after, gap) -> bool` converts a completed size change into at most one internal column seam and one row seam. It ignores translation-only changes, clamps transfers to the adjacent pair and a protective size floor, and stores pixel-derived weights rather than desktop coordinates. It does not know HWNDs or move windows.
 - `Group::reconcile(observed)` shares the existing stable ordering helper and resets proportions only when membership changes; swaps leave proportions intact. One map owns order and proportions together for each `(desktop GUID, monitor)`.
@@ -226,7 +230,7 @@ The implementation stays in one package. No plugin engine or unnecessary abstrac
 - `Language::from_langid` maps the primary language of `GetUserDefaultUILanguage` to Russian or English. Localization is selected when the panel opens, without reading files or calling a service.
 - `PanelWindow::open_home` captures the current cursor and monitor on every menu opening, including Back and Escape. `toggle` shares that path. `popup_rect(work, cursor, size)` centers the fitted menu on the newly captured cursor; `centered_rect` always centers a newly opened shortcut view in its work area. Both share the pure size/edge clamping in `rect_at`. No gap, above-cursor fallback, or return-position cache is kept.
 - `open_shortcuts` refreshes the menu's current monitor before centering. Manual shortcut-window positions are not reused on another opening. A separate layout pass refreshes child geometry and DPI-scaled fonts without repositioning a window the user is dragging.
-- `PanelWindow::show_page` reuses one root HWND, switches visible controls, and lays out either two Home columns using the existing `grid` function or the compact shortcut list. The Home size is 368×132 logical pixels instead of 368×266; its button row is 36 pixels high, with a 2-pixel gap and 7-pixel side margins at 96 DPI. Native owner-drawn buttons keep accessible text, focus indicators, and standard keyboard/click behavior.
+- `PanelWindow::show_page` переиспользует один topmost HWND и переключает видимые контролы; `layout` вписывает макеты 640×400/1100×720 в рабочую область. Три шрифта кэшируются по фактическому масштабу макета. Нативные owner-drawn BUTTON сохраняют доступные подписи, индикаторы фокуса и стандартную механику клавиатуры/нажатий.
 - В 1.3.1 Home имеет размер 368×170 логических пикселей: существующий `grid` располагает три действия в двух рядах. Пятый нативный контрол — независимый крестик с доступным текстом «Закрыть панель»; он виден на обеих страницах, тогда как плитка «Выход» — только на Home.
 - `ensure_fonts` reuses fonts across pages and repeated openings at the same DPI. `show_page` never activates a hidden panel; only explicit invocation shows and activates it, so offscreen rendering tests do not steal focus.
 - `PanelWindow::dismiss_key` returns from Shortcuts to Home or hides Home on Escape, after drag cancellation has had priority. `hide` restores only a live current-desktop window and only if our panel owned foreground activation. Losing activation hides without stealing focus. DPI changes preserve the dragged position and refresh child layout.
@@ -241,9 +245,9 @@ The implementation stays in one package. No plugin engine or unnecessary abstrac
 - `PanelTheme` owns reusable background/header brushes and interior-mutable palette data shared with native callbacks through a stable `Rc` allocation. The parent HWND's user data is valid until the parent and all children have been destroyed.
 - `PanelWindow::refresh_theme` applies the same palette to both pages and requests the documented DWM dark non-client appearance. It runs on open or queued setting/theme notifications, not the layout timer.
 - `apply_theme` is the shared application path for automatic appearance and the opt-in hidden-window integration test. The test renders both palettes without changing Windows preferences or running the tiling manager.
-- The shortcut list retains native selection and scrolling but hides redundant column headings. The previous header subclass and custom header-paint path are removed. Menu tiles share one owner-draw painter and the existing surface/background brushes.
+- В 1.3.3 `help_sections` распределяет общий реестр по четырём разделам, а owner-drawn STATIC рисует подписи и сочетания в рамках. Доступный текст включает все разделы и строки. Старый ListView и его FFI-структуры удалены. Общие `draw_wordmark`, `draw_key`, `rounded_frame` и контурный painter значков не создают GDI-объекты на каждом кадре; высокая контрастность использует системный цвет текста и границ.
 - Panel fonts and child windows are reused while open, refreshed on the next opening, and released when the manager exits. Initialization failure reports an error without stopping window management. Our process's windows are already excluded from tiling. The help action is dispatched before paused/desktop-dependent commands.
-- `build.rs` reads the checked-in ICO, validates its directory and bounds, packages its images and group directory into a standard Windows `.res`, and passes it to the linker. It also embeds a small Common Controls v6 manifest so native table controls use the themed Windows implementation. The build remains dependency-free and does not need a resource compiler. The executable currently uses the simplified vector icon; the README uses the owner's separate illustration.
+- `build.rs` reads the checked-in ICO, validates its directory and bounds, packages its images and group directory into a standard Windows `.res`, and passes it to the linker. It also embeds a small Common Controls v6 manifest for the native UI. The build remains dependency-free and does not need a resource compiler. The executable currently uses the simplified vector icon; the README uses the owner's separate illustration.
 
 ### Safety review
 
@@ -261,7 +265,7 @@ No undocumented Explorer COM vtables, fake desktop hiding, automatic focus steal
 
 ### Verification
 
-The opt-in native appearance test creates only its own hidden panel and renders both pages in light, dark, and a system-color palette. It checks backgrounds, tile borders, native table colors, font/brush reuse, control visibility, cursor placement, pause/resume labels, queued button commands, and setting-change notification delivery. It does not register hotkeys, initialize tiling, activate its hidden window, move other windows, or write Windows settings:
+Нативный opt-in тест создаёт только собственные скрытые окна: меню, справку и стартовый логотип. Он проверяет все палитры, контурные границы, доступные подписи разделов и кнопок, кэширование шрифтов/кистей, геометрию, видимость, команды и уведомления темы. Стартовый HWND проверяется на no-activate/topmost/пропуск мыши, игнорирование WM_CLOSE, секундное подтверждение и освобождение ресурсов. Тест не регистрирует горячие клавиши, не запускает плиточную раскладку, не активирует свои окна, не перемещает пользовательские окна и не меняет настройки Windows:
 
 ```powershell
 cargo test native_panel_palettes -- --ignored --test-threads=1
@@ -299,9 +303,17 @@ Version 1.3.0 passed formatting, warning-free Clippy, release compilation, 30 re
 
 Затем 1.3.2 была запущена вместо штатно завершённой 1.3.1. Процесс работал; владелец одобрил публикацию 1.3.2. Это не заменяет полную матрицу совместимости и не разрешает публикацию следующей версии.
 
+Релиз `v1.3.2` опубликован с EXE, ZIP и SHA256SUMS.txt после явного разрешения владельца.
+
+Локальная 1.3.3 прошла форматирование, Clippy с `-D warnings`, 44 обычных теста, отдельный нативный тест и release-сборку. Проверки включают полноту/уникальность четырёх RU/EN-разделов из реестра сочетаний, секундный порог 999/1000 мс, сброс при неуспехе/пропуске/обратном времени и допуск двух пикселей по всем четырём границам. Нативный тест проверяет доступный текст, расположение и команды кнопок, кэширование ресурсов, тёмную/светлую/системную отрисовку, топологию HWND и отсутствие активации. Только собственный скрытый стартовый HWND проверяется на центрирование, topmost/no-activate/пропуск мыши, непрозрачность alpha=255, игнорирование WM_CLOSE, закрытие по искусственно заданным секундным наблюдениям и очистку при выходе. Обновление темы логотипа приходит через нативные уведомления, не опрос реестра на таймере.
+
+Отрисовки получены только из собственных скрытых окон, без захвата рабочего стола; тёмный и светлый варианты просмотрены. Сборка находится в `target/preview-1.3.3`, работающий EXE 1.3.2 не меняется. Нативный тест не доказывает успешность живой стартовой раскладки с пользовательскими приложениями: такой запуск, поведение при отказах размеров, реальные жесты и многоэкранный/DPI-сценарий остаются ручной проверкой. Версия 1.3.3 не установлена и не опубликована.
+
 Before calling a release stable, test two desktops and two monitors, rapid switching, moving windows between desktops, minimize/restore, floating and pinned windows, DPI changes, monitor reconnection, Explorer restart, pause, and exit. Save work before testing.
 
 ## Roadmap
+
+- Затемнение экрана и другие визуальные эффекты отложены до 1.4 по просьбе владельца; в 1.3.3 их нет.
 
 - Remove the console in release builds using the Windows subsystem, while retaining bounded file diagnostics and a visible startup-error path. Deferred at the user's request; still not implemented in v1.2.0.
 - Complete and record the native desktop compatibility matrix and idle CPU/memory measurements.

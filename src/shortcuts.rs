@@ -75,18 +75,49 @@ impl Language {
     }
 }
 
+#[derive(Clone)]
 pub struct HelpRow {
-    pub emoji: &'static str,
     pub keys: String,
     pub description: &'static str,
+    pub section: HelpSection,
 }
 
-pub fn help_columns(language: Language) -> [&'static str; 3] {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelpSection {
+    Navigation,
+    Layout,
+    Window,
+    Management,
+}
+
+impl HelpSection {
+    pub fn title(self, language: Language) -> &'static str {
+        match self {
+            Self::Navigation => language.text("NAVIGATION", "НАВИГАЦИЯ"),
+            Self::Layout => language.text("LAYOUT", "РАСПОЛОЖЕНИЕ"),
+            Self::Window => language.text("WINDOW", "ОКНО"),
+            Self::Management => language.text("MANAGEMENT", "УПРАВЛЕНИЕ"),
+        }
+    }
+}
+
+pub fn help_sections(language: Language) -> [(HelpSection, Vec<HelpRow>); 4] {
+    let rows = help_rows(language);
     [
-        "",
-        language.text("Shortcut", "Клавиши"),
-        language.text("Action", "Действие"),
+        HelpSection::Navigation,
+        HelpSection::Layout,
+        HelpSection::Window,
+        HelpSection::Management,
     ]
+    .map(|section| {
+        (
+            section,
+            rows.iter()
+                .filter(|row| row.section == section)
+                .cloned()
+                .collect(),
+        )
+    })
 }
 
 impl Action {
@@ -98,20 +129,20 @@ impl Action {
         let (emoji, english, russian) = match self {
             Self::Help => ("🐉", "Menu", "Меню"),
             Self::Shortcuts => ("⌨️", "Keys", "Клавиши"),
-            Self::Focus(Direction::Left) => ("⬅️", "Focus ←", "Фокус ←"),
-            Self::Focus(Direction::Down) => ("⬇️", "Focus ↓", "Фокус ↓"),
-            Self::Focus(Direction::Up) => ("⬆️", "Focus ↑", "Фокус ↑"),
-            Self::Focus(Direction::Right) => ("➡️", "Focus →", "Фокус →"),
-            Self::Swap(Direction::Left) => ("🔀", "Swap ←", "Обмен ←"),
-            Self::Swap(Direction::Down) => ("🔀", "Swap ↓", "Обмен ↓"),
-            Self::Swap(Direction::Up) => ("🔀", "Swap ↑", "Обмен ↑"),
-            Self::Swap(Direction::Right) => ("🔀", "Swap →", "Обмен →"),
+            Self::Focus(Direction::Left) => ("⬅️", "Focus left", "Фокус влево"),
+            Self::Focus(Direction::Down) => ("⬇️", "Focus down", "Фокус вниз"),
+            Self::Focus(Direction::Up) => ("⬆️", "Focus up", "Фокус вверх"),
+            Self::Focus(Direction::Right) => ("➡️", "Focus right", "Фокус вправо"),
+            Self::Swap(Direction::Left) => ("🔀", "Swap left", "Обмен влево"),
+            Self::Swap(Direction::Down) => ("🔀", "Swap down", "Обмен вниз"),
+            Self::Swap(Direction::Up) => ("🔀", "Swap up", "Обмен вверх"),
+            Self::Swap(Direction::Right) => ("🔀", "Swap right", "Обмен вправо"),
             Self::ToggleFloating => ("🪶", "Float", "Плавающее"),
             Self::Tile => ("🧩", "Grid", "Сетка"),
             Self::ToggleMaximize => ("🔲", "Maximize", "Развернуть"),
             Self::Minimize => ("📥", "Minimize", "Свернуть"),
             Self::TogglePause => ("⏯️", "Pause", "Пауза"),
-            Self::Close => ("✖️", "Close", "Закрыть"),
+            Self::Close => ("✖️", "Close window", "Закрыть окно"),
             Self::Exit => ("🚪", "Exit", "Выход"),
         };
         (emoji, language.text(english, russian))
@@ -157,23 +188,30 @@ pub fn help_rows(language: Language) -> Vec<HelpRow> {
     let mut rows: Vec<_> = groups
         .into_iter()
         .map(|(action, keys)| {
-            let (emoji, description) = action.caption(language);
+            let (_, description) = action.caption(language);
             HelpRow {
-                emoji,
                 keys,
                 description,
+                section: match action {
+                    Action::Focus(_) => HelpSection::Navigation,
+                    Action::Swap(_) | Action::ToggleFloating | Action::Tile => HelpSection::Layout,
+                    Action::ToggleMaximize | Action::Minimize | Action::Close => {
+                        HelpSection::Window
+                    }
+                    _ => HelpSection::Management,
+                },
             }
         })
         .collect();
     rows.push(HelpRow {
-        emoji: "🖥️",
         keys: "Win+Ctrl+← / →".into(),
-        description: language.text("Desktops", "Столы"),
+        description: language.text("Desktops", "Рабочие столы"),
+        section: HelpSection::Navigation,
     });
     rows.push(HelpRow {
-        emoji: "🗂️",
         keys: "Win+Tab".into(),
         description: language.text("Overview", "Обзор"),
+        section: HelpSection::Navigation,
     });
     rows
 }
@@ -182,6 +220,29 @@ pub fn help_rows(language: Language) -> Vec<HelpRow> {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn help_has_four_complete_nonduplicated_localized_sections() {
+        for language in [Language::Russian, Language::English] {
+            let sections = help_sections(language);
+            assert_eq!(
+                sections
+                    .iter()
+                    .map(|(_, rows)| rows.len())
+                    .collect::<Vec<_>>(),
+                vec![6, 6, 3, 3]
+            );
+            let mut keys = HashSet::new();
+            for (section, rows) in sections {
+                assert!(!section.title(language).is_empty());
+                for row in rows {
+                    assert_eq!(row.section, section);
+                    assert!(keys.insert(row.keys));
+                }
+            }
+            assert_eq!(keys.len(), help_rows(language).len());
+        }
+    }
 
     #[test]
     fn hotkeys_are_unique_with_help_and_emergency_controls() {
@@ -218,11 +279,11 @@ mod tests {
         }
         assert_eq!(
             rows.iter()
-                .filter(|row| row.description == "Focus ↓")
+                .filter(|row| row.description == "Focus down")
                 .count(),
             1
         );
-        assert!(rows.iter().all(|row| !row.emoji.is_empty()));
+        assert!(rows.iter().all(|row| !row.description.is_empty()));
         assert_eq!(rows.len(), 18);
     }
 
@@ -264,7 +325,7 @@ mod tests {
         let russian = help_rows(Language::Russian);
         for (en, ru) in english.iter().zip(&russian) {
             assert_eq!(en.keys, ru.keys);
-            assert_eq!(en.emoji, ru.emoji);
+            assert_eq!(en.section, ru.section);
             assert_ne!(en.description, ru.description);
         }
     }

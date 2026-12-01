@@ -46,6 +46,20 @@ pub struct Palette {
 }
 
 impl Palette {
+    pub fn secondary(self) -> u32 {
+        let channel = |shift: u32| {
+            (2 * ((self.text >> shift) & 255u32) + ((self.background >> shift) & 255u32)) / 3
+        };
+        rgb(channel(0) as u8, channel(8) as u8, channel(16) as u8)
+    }
+
+    pub fn outline(self) -> u32 {
+        let channel = |shift: u32| {
+            (((self.text >> shift) & 255u32) + 2 * ((self.background >> shift) & 255u32)) / 3
+        };
+        rgb(channel(0) as u8, channel(8) as u8, channel(16) as u8)
+    }
+
     pub fn for_theme(theme: Theme, system: Self) -> Self {
         match theme {
             Theme::Light => Self {
@@ -113,6 +127,9 @@ mod tests {
     fn both_palettes_have_high_text_contrast() {
         for theme in [Theme::Light, Theme::Dark] {
             let palette = Palette::for_theme(theme, Palette::default());
+            let a = luminance(palette.secondary());
+            let b = luminance(palette.background);
+            assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5);
             for (background, text) in [
                 (palette.background, palette.text),
                 (palette.header, palette.header_text),
