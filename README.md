@@ -5,7 +5,7 @@
 <h1 align="center">Organazio</h1>
 <p align="center">A small native Windows tiling manager. Real Windows desktops. No webview.</p>
 
-**Unreleased 1.2.2.** Written in Rust using Win32, DWM, and the documented `IVirtualDesktopManager` API. One process, no GUI framework, no third-party Rust dependencies, no custom compositor, and no replacement desktop system. Virtual-desktop compatibility still has the limitations described below; a version number is not a stability guarantee. Follow-up changes stay in this iteration until an explicit release instruction.
+**Version 1.2.2.** Written in Rust using Win32, DWM, and the documented `IVirtualDesktopManager` API. One process, no GUI framework, no third-party Rust dependencies, no custom compositor, and no replacement desktop system. Virtual-desktop compatibility still has the limitations described below; a version number is not a stability guarantee.
 
 Organazio arranges eligible windows into an even grid on each monitor of the current native Windows virtual desktop. It provides GlazeWM-style directional controls without hiding windows to imitate workspaces.
 
@@ -210,7 +210,7 @@ Version 1.2.0 passed formatting, warning-free Clippy, release compilation, 17 re
 
 The unreleased 1.2.1 iteration passed formatting, warning-free Clippy, release compilation, 20 regular tests, and the native hidden-panel test. Added checks cover immediate-action dismissal policy, unconditional help centering, physical drag offsets, exclusion of interactive controls from drag initiation, cancellation state, fresh cursor sampling when returning to the menu, and in-place layout after a simulated DPI notification. Back, Escape, and Alt+H reuse the same menu-opening method without a return-position cache. Hidden tests do not acquire mouse capture or activate the window. Real mouse gestures, capture loss during user interaction, and cross-monitor DPI dragging still require manual verification. No 1.2.1 tag or release is created automatically.
 
-The unreleased 1.2.2 iteration passed formatting, warning-free Clippy, release compilation, 20 regular tests, and the native hidden-panel test. Cursor-centered geometry covers negative monitors, odd dimensions, all-edge clamping, oversized panels, invalid sizes, and extreme cursor coordinates. Hidden native rendering checks the wordmark in light, dark, and system palettes on both pages, shared terminal-font handles, and the same centered placement contract used on return from help. The updated Home rendering was visually inspected. These checks do not replace interactive multi-monitor/DPI testing. No 1.2.2 publication is authorized by implementation alone.
+Version 1.2.2 passed formatting, warning-free Clippy, release compilation, 20 regular tests, and the native hidden-panel test. Cursor-centered geometry covers negative monitors, odd dimensions, all-edge clamping, oversized panels, invalid sizes, and extreme cursor coordinates. Hidden native rendering checks the wordmark in light, dark, and system palettes on both pages, shared terminal-font handles, and the same centered placement contract used on return from help. The updated Home rendering was visually inspected, and the owner approved the installed build after interactive use. These checks do not replace comprehensive multi-monitor/DPI testing.
 
 Before calling a release stable, test two desktops and two monitors, rapid switching, moving windows between desktops, minimize/restore, floating and pinned windows, DPI changes, monitor reconnection, Explorer restart, pause, and exit. Save work before testing.
 
