@@ -23,7 +23,9 @@ The executable is unsigned. Windows may show a SmartScreen warning. Do not disab
 
 | Shortcut | Action |
 |---|---|
-| Alt+H/J/K/L or Alt+arrow keys | Focus left / down / up / right |
+| Alt+H | Toggle the native keyboard-shortcut panel |
+| Alt+arrow keys | Focus left / down / up / right |
+| Alt+J/K/L | Focus down / up / right |
 | Alt+Shift+H/J/K/L or Alt+Shift+arrow keys | Swap windows in that direction |
 | Alt+Shift+Space | Toggle floating / tiled |
 | Alt+T | Return a floating window to the grid |
@@ -35,7 +37,9 @@ The executable is unsigned. Windows may show a SmartScreen warning. Do not disab
 | Win+Ctrl+Left/Right | Switch native Windows desktops |
 | Win+Tab | Manage native desktops and move windows |
 
-Bindings are based on the [GlazeWM sample configuration](https://github.com/glzr-io/glazewm/blob/main/resources/assets/sample-config.yaml), but Organazio is not a compatible reimplementation. Alt+F uses native maximization, not fullscreen. Shortcuts are defined in the single `BINDINGS` table in `src/windows.rs`. A registration conflict aborts startup and releases acquired resources.
+Bindings are based on the [GlazeWM sample configuration](https://github.com/glzr-io/glazewm/blob/main/resources/assets/sample-config.yaml), but Organazio is not a compatible reimplementation. Alt+F uses native maximization, not fullscreen. Shortcuts are defined in the single `BINDINGS` table in `src/shortcuts.rs`. A registration conflict aborts startup and releases acquired resources.
+
+The working tree adds an Alt+H shortcut panel; it is not included in the original v0.1.0 download. Alt+H intentionally replaces the old focus-left alias; Alt+Left still focuses left. The panel shows emoji, shortcuts, and descriptions generated from the same binding registry used for registration. It is a lazily created native Win32 window, not a webview or another process. Repeating Alt+H, pressing Esc, or activating another application dismisses it. Help remains available while management is paused. The Windows user-interface language selects Russian or English automatically; unsupported languages fall back to English. This follows the display language, not the current keyboard layout. Native font rendering may display emoji in monochrome.
 
 ## Behavior
 
@@ -118,7 +122,8 @@ Organazio/
   src/
     main.rs               entry point
     model.rs              pure geometry, window ordering, unit tests
-    windows.rs            Win32/COM, events, hotkeys, state, layout application
+    shortcuts.rs          shared action/binding registry, help rows, localization
+    windows.rs            Win32/COM, events, hotkeys, native panel, layout application
 ```
 
 The implementation stays in one package. No plugin engine or unnecessary abstraction layers. Tests live next to their code. The optional local `AGENTS.md` is ignored and not part of the published documentation.
@@ -135,7 +140,13 @@ The implementation stays in one package. No plugin engine or unnecessary abstrac
 - `command(Action)` uses the shared grid and neighbor functions. Close sends asynchronous `WM_CLOSE`, never forcibly terminates an application. Pause and exit remain independent of current-window eligibility.
 - `monitor_area` checks work areas at idle without global enumeration.
 - `run` owns COM, hooks, hotkeys, the timer, and message dispatch on one thread. WinEvent callbacks only post events; they do not mutate layout state.
-- `build.rs` reads the checked-in ICO, validates its directory and bounds, packages its images and group directory into a standard Windows `.res`, and passes it to the linker. The build remains dependency-free and does not need a resource compiler. The executable currently uses the simplified vector icon; the README uses the owner's separate illustration.
+- `Action` and `BINDINGS` in `shortcuts.rs` are the shared source of truth for hotkey registration, dispatch, and help content. Each action owns its emoji and English/Russian description. `help_rows(language)` groups aliases from the registry; the two native Windows desktop shortcuts are explicitly listed as OS-owned.
+- `Language::from_langid` maps the primary language of `GetUserDefaultUILanguage` to Russian or English. Localization is selected when the panel opens, without reading files or calling a service.
+- `HelpWindow::toggle` lazily registers a Win32 class and creates a tool-window panel with a native report-list control, heading, and dismissal hint. It centers on the foreground monitor, scales to that monitor's DPI, caps its size to the work area, and uses the existing message loop. It has no additional timer or thread.
+- `HelpWindow::dismiss_key` handles Escape from any panel child; `hide` restores the previous window only if it is still alive and belongs to the current desktop. Losing activation hides without stealing focus. A DPI change hides the panel so the next opening can lay it out correctly.
+- The panel is recreated if its existing HWND belongs to another native desktop, rather than relying on undocumented desktop APIs or retaining a tool window on the wrong desktop.
+- Panel fonts and child windows are reused while open, refreshed on the next opening, and released when the manager exits. Initialization failure reports an error without stopping window management. Our process's windows are already excluded from tiling. The help action is dispatched before paused/desktop-dependent commands.
+- `build.rs` reads the checked-in ICO, validates its directory and bounds, packages its images and group directory into a standard Windows `.res`, and passes it to the linker. It also embeds a small Common Controls v6 manifest so native table controls use the themed Windows implementation. The build remains dependency-free and does not need a resource compiler. The executable currently uses the simplified vector icon; the README uses the owner's separate illustration.
 
 ### Safety review
 
@@ -149,6 +160,8 @@ The process was subsequently launched for interactive testing. No complete resul
 
 The branded Organazio release build also passed formatting, all seven tests, and warning-free Clippy. Its executable icon was extracted and inspected, and its PE imports were checked to contain only Windows system libraries. The renamed process was started successfully and the local startup shortcut was migrated. None of these checks substitute for the desktop-switch compatibility matrix.
 
+The local Alt+H update passed formatting, warning-free Clippy, release compilation, and ten tests, including help coverage of every binding, alias grouping, Russian/English translations, language fallback, and native structure sizes. An interactive check found 18 native table rows and correctly selected Russian for Windows UI language `0x0419`; a panel-only capture confirmed readable text and emoji glyphs. Escape was delivered to the list control and the panel was subsequently hidden while the manager remained alive. Desktop transitions with the panel, other DPI settings, pause interaction, and other UI languages still need interactive coverage. Synthetic thread messages may be denied foreground activation by Windows; no foreground-lock restrictions are bypassed.
+
 Before calling a release stable, test two desktops and two monitors, rapid switching, moving windows between desktops, minimize/restore, floating and pinned windows, DPI changes, monitor reconnection, Explorer restart, pause, and exit. Save work before testing.
 
 ## Roadmap
@@ -156,6 +169,7 @@ Before calling a release stable, test two desktops and two monitors, rapid switc
 - Remove the console in release builds using the Windows subsystem, while retaining bounded file diagnostics and a visible startup-error path. Deferred at the user's request; not part of v0.1.0.
 - Complete and record the native desktop compatibility matrix and idle CPU/memory measurements.
 - Consider configurable exclusions and bindings only after the desktop behavior is reliable.
+- Evolve the Alt+H panel into a small Flow Launcher-like command/search surface without a webview. This iteration adds only shortcut help: no application indexing, search service, plugins, or extra background process.
 
 ## Artwork
 

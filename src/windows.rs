@@ -1,5 +1,6 @@
 //! All FFI and unsafe boundaries live here; COM stays on the message-loop thread.
-use crate::model::{grid, neighbor, reconcile, Direction, Rect};
+use crate::model::{grid, neighbor, reconcile, Rect};
+use crate::shortcuts::{help_rows, Action, Language, BINDINGS};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -15,47 +16,6 @@ const WM_HOTKEY: u32 = 0x0312;
 const WM_WAKE: u32 = 0x8001;
 const GAP: i32 = 6;
 static THREAD: AtomicU32 = AtomicU32::new(0);
-
-#[derive(Clone, Copy)]
-enum Action {
-    Focus(Direction),
-    Swap(Direction),
-    ToggleFloating,
-    Tile,
-    ToggleMaximize,
-    Minimize,
-    TogglePause,
-    Close,
-    Exit,
-}
-
-const ALT: u32 = 1;
-const SHIFT: u32 = 4;
-const BINDINGS: &[(u32, u32, Action)] = &[
-    (ALT, b'H' as u32, Action::Focus(Direction::Left)),
-    (ALT, b'J' as u32, Action::Focus(Direction::Down)),
-    (ALT, b'K' as u32, Action::Focus(Direction::Up)),
-    (ALT, b'L' as u32, Action::Focus(Direction::Right)),
-    (ALT | SHIFT, b'H' as u32, Action::Swap(Direction::Left)),
-    (ALT | SHIFT, b'J' as u32, Action::Swap(Direction::Down)),
-    (ALT | SHIFT, b'K' as u32, Action::Swap(Direction::Up)),
-    (ALT | SHIFT, b'L' as u32, Action::Swap(Direction::Right)),
-    (ALT, 0x25, Action::Focus(Direction::Left)),
-    (ALT, 0x28, Action::Focus(Direction::Down)),
-    (ALT, 0x26, Action::Focus(Direction::Up)),
-    (ALT, 0x27, Action::Focus(Direction::Right)),
-    (ALT | SHIFT, 0x25, Action::Swap(Direction::Left)),
-    (ALT | SHIFT, 0x28, Action::Swap(Direction::Down)),
-    (ALT | SHIFT, 0x26, Action::Swap(Direction::Up)),
-    (ALT | SHIFT, 0x27, Action::Swap(Direction::Right)),
-    (ALT | SHIFT, 0x20, Action::ToggleFloating),
-    (ALT, b'T' as u32, Action::Tile),
-    (ALT, b'F' as u32, Action::ToggleMaximize),
-    (ALT, b'M' as u32, Action::Minimize),
-    (ALT | SHIFT, b'P' as u32, Action::TogglePause),
-    (ALT | SHIFT, b'Q' as u32, Action::Close),
-    (ALT | SHIFT, b'E' as u32, Action::Exit),
-];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(C)]
@@ -89,6 +49,60 @@ struct MonitorInfo {
     monitor: Rect,
     work: Rect,
     flags: u32,
+}
+
+#[repr(C)]
+struct WindowClass {
+    style: u32,
+    procedure: unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize,
+    class_extra: i32,
+    window_extra: i32,
+    instance: Handle,
+    icon: Handle,
+    cursor: Handle,
+    background: Handle,
+    menu: *const u16,
+    name: *const u16,
+}
+
+#[repr(C)]
+struct ListColumn {
+    mask: u32,
+    format: i32,
+    width: i32,
+    text: *mut u16,
+    text_capacity: i32,
+    subitem: i32,
+    image: i32,
+    order: i32,
+    min_width: i32,
+    default_width: i32,
+    ideal_width: i32,
+}
+
+#[repr(C)]
+struct ListItem {
+    mask: u32,
+    item: i32,
+    subitem: i32,
+    state: u32,
+    state_mask: u32,
+    text: *mut u16,
+    text_capacity: i32,
+    image: i32,
+    data: isize,
+    indent: i32,
+    group_id: i32,
+    column_count: u32,
+    columns: *mut u32,
+    column_formats: *mut i32,
+    group: i32,
+}
+
+#[repr(C)]
+struct CommonControls {
+    size: u32,
+    classes: u32,
 }
 
 type EventCallback = unsafe extern "system" fn(Handle, u32, Hwnd, i32, i32, u32, u32);
@@ -135,6 +149,59 @@ extern "system" {
     fn PostThreadMessageW(thread: u32, message: u32, wparam: usize, lparam: isize) -> i32;
     fn PostMessageW(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> i32;
     fn SetProcessDpiAwarenessContext(context: Handle) -> i32;
+    fn RegisterClassW(class: *const WindowClass) -> u16;
+    fn CreateWindowExW(
+        extended: u32,
+        class: *const u16,
+        title: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: Hwnd,
+        menu: Handle,
+        instance: Handle,
+        data: Handle,
+    ) -> Hwnd;
+    fn DefWindowProcW(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> isize;
+    fn DestroyWindow(hwnd: Hwnd) -> i32;
+    fn ShowWindow(hwnd: Hwnd, command: i32) -> i32;
+    fn SetWindowTextW(hwnd: Hwnd, text: *const u16) -> i32;
+    fn SendMessageW(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> isize;
+    fn GetAncestor(hwnd: Hwnd, flags: u32) -> Hwnd;
+    fn GetDpiForWindow(hwnd: Hwnd) -> u32;
+    fn SetFocus(hwnd: Hwnd) -> Hwnd;
+    fn MoveWindow(hwnd: Hwnd, x: i32, y: i32, width: i32, height: i32, repaint: i32) -> i32;
+    fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+    fn LoadCursorW(instance: Handle, name: *const u16) -> Handle;
+    fn LoadIconW(instance: Handle, name: *const u16) -> Handle;
+}
+
+#[link(name = "comctl32")]
+extern "system" {
+    fn InitCommonControlsEx(controls: *const CommonControls) -> i32;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateFontW(
+        height: i32,
+        width: i32,
+        escapement: i32,
+        orientation: i32,
+        weight: i32,
+        italic: u32,
+        underline: u32,
+        strikeout: u32,
+        charset: u32,
+        output_precision: u32,
+        clip_precision: u32,
+        quality: u32,
+        pitch: u32,
+        face: *const u16,
+    ) -> Handle;
+    fn DeleteObject(object: Handle) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -144,6 +211,8 @@ extern "system" {
     fn CreateMutexW(attributes: *const c_void, owner: i32, name: *const u16) -> Handle;
     fn CloseHandle(handle: Handle) -> i32;
     fn GetLastError() -> u32;
+    fn GetModuleHandleW(name: *const u16) -> Handle;
+    fn GetUserDefaultUILanguage() -> u16;
 }
 
 #[link(name = "dwmapi")]
@@ -653,6 +722,409 @@ fn monitor_area(monitor: isize) -> Option<Rect> {
     (unsafe { GetMonitorInfoW(monitor as Handle, &mut info) } != 0).then_some(info.work)
 }
 
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(Some(0)).collect()
+}
+
+unsafe extern "system" fn help_procedure(
+    hwnd: Hwnd,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    if message == 0x0010 // WM_CLOSE: never quit the manager when the panel closes.
+        || message == 0x02e0 // WM_DPICHANGED: recompute fonts/layout on the next opening.
+        || (message == 0x0006 && wparam & 0xffff == 0)
+    // WA_INACTIVE
+    {
+        // SAFETY: this callback receives our live window; hiding is non-destructive.
+        unsafe {
+            ShowWindow(hwnd, 0);
+        }
+        return 0;
+    }
+    // SAFETY: forward unhandled messages using the original Win32 arguments.
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+#[derive(Default)]
+struct HelpWindow {
+    hwnd: Hwnd,
+    children: [Hwnd; 3], // Heading, report list, dismissal hint.
+    fonts: [Handle; 2],
+    previous: Option<WindowId>,
+}
+
+impl HelpWindow {
+    fn create(&mut self, area: Rect) -> Result<(), String> {
+        if !self.hwnd.is_null() {
+            return Ok(());
+        }
+        // SAFETY: all pointers are null-terminated strings or valid stack structures.
+        // The class callback is static; child controls are owned by our HWND.
+        unsafe {
+            let controls = CommonControls {
+                size: size_of::<CommonControls>() as u32,
+                classes: 1,
+            };
+            if InitCommonControlsEx(&controls) == 0 {
+                return Err(last_error("could not initialize native list controls"));
+            }
+            let instance = GetModuleHandleW(null());
+            let name = wide("Organazio.Shortcuts");
+            let class = WindowClass {
+                style: 0,
+                procedure: help_procedure,
+                class_extra: 0,
+                window_extra: 0,
+                instance,
+                // MAKEINTRESOURCE: Win32 interprets this value as an ID, not an address.
+                icon: LoadIconW(instance, std::ptr::without_provenance::<u16>(1)),
+                cursor: LoadCursorW(null_mut(), 32512usize as *const u16),
+                background: 6usize as Handle, // System COLOR_WINDOW brush, not owned.
+                menu: null(),
+                name: name.as_ptr(),
+            };
+            if RegisterClassW(&class) == 0 && GetLastError() != 1410 {
+                return Err(last_error("could not register the shortcut panel class"));
+            }
+            self.hwnd = CreateWindowExW(
+                0x80,
+                name.as_ptr(),
+                wide("Organazio").as_ptr(),
+                0x80000000 | 0x00800000, // WS_POPUP | WS_BORDER, initially hidden.
+                area.left,
+                area.top,
+                1,
+                1,
+                null_mut(),
+                null_mut(),
+                instance,
+                null_mut(),
+            );
+            if self.hwnd.is_null() {
+                return Err(last_error("could not create the shortcut panel"));
+            }
+            for (index, control) in ["STATIC", "SysListView32", "STATIC"].iter().enumerate() {
+                let extra = if index == 1 {
+                    0x0001 | 0x0004 | 0x0008 | 0x8000
+                } else {
+                    0
+                };
+                self.children[index] = CreateWindowExW(
+                    0,
+                    wide(control).as_ptr(),
+                    null(),
+                    0x40000000 | 0x10000000 | extra, // WS_CHILD | WS_VISIBLE
+                    0,
+                    0,
+                    1,
+                    1,
+                    self.hwnd,
+                    null_mut(),
+                    instance,
+                    null_mut(),
+                );
+                if self.children[index].is_null() {
+                    let error = last_error("could not create a shortcut panel control");
+                    self.destroy();
+                    return Err(error);
+                }
+            }
+            SendMessageW(self.children[1], 0x1036, 0, 0x10000 | 0x0020 | 0x4000);
+        }
+        Ok(())
+    }
+
+    fn populate(&mut self, language: Language, dpi: u32) -> Result<(), String> {
+        let scale = |value: i32| (value * dpi as i32 / 96).max(1);
+        // SAFETY: children are live, and SendMessage copies text synchronously.
+        // Fonts are replaced only after all controls stop referring to the old ones.
+        unsafe {
+            let face = wide("Segoe UI Emoji");
+            let fonts = [
+                CreateFontW(
+                    -scale(20),
+                    0,
+                    0,
+                    0,
+                    600,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    5,
+                    0,
+                    face.as_ptr(),
+                ),
+                CreateFontW(
+                    -scale(14),
+                    0,
+                    0,
+                    0,
+                    400,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    5,
+                    0,
+                    face.as_ptr(),
+                ),
+            ];
+            if fonts.iter().any(|font| font.is_null()) {
+                for font in fonts {
+                    if !font.is_null() {
+                        DeleteObject(font);
+                    }
+                }
+                return Err(last_error("could not create shortcut panel fonts"));
+            }
+            for (index, &child) in self.children.iter().enumerate() {
+                SendMessageW(child, 0x0030, fonts[usize::from(index != 0)] as usize, 1);
+            }
+            for old in std::mem::replace(&mut self.fonts, fonts) {
+                if !old.is_null() {
+                    DeleteObject(old);
+                }
+            }
+            SetWindowTextW(
+                self.children[0],
+                wide(language.text(
+                    "🐉 Organazio · Keyboard shortcuts",
+                    "🐉 Organazio · Сочетания клавиш",
+                ))
+                .as_ptr(),
+            );
+            SetWindowTextW(
+                self.children[2],
+                wide(language.text(
+                    "Esc / Alt+H / click outside to close",
+                    "Esc / Alt+H / клик вне окна — закрыть",
+                ))
+                .as_ptr(),
+            );
+            let mut client = Rect::default();
+            if GetClientRect(self.hwnd, &mut client) == 0 {
+                return Err(last_error("could not measure the shortcut panel"));
+            }
+            let padding = scale(16);
+            let width = (client.width() - 2 * padding).max(1);
+            let table_top = scale(60);
+            let table_height = (client.height() - table_top - scale(48)).max(1);
+            if MoveWindow(self.children[0], padding, padding, width, scale(36), 1) == 0
+                || MoveWindow(self.children[1], padding, table_top, width, table_height, 1) == 0
+                || MoveWindow(
+                    self.children[2],
+                    padding,
+                    client.height() - scale(32),
+                    width,
+                    scale(24),
+                    1,
+                ) == 0
+            {
+                return Err(last_error("could not position shortcut panel controls"));
+            }
+            let list = self.children[1];
+            SendMessageW(list, 0x1009, 0, 0); // LVM_DELETEALLITEMS
+            for _ in 0..3 {
+                if SendMessageW(list, 0x101c, 0, 0) == 0 {
+                    break;
+                }
+            }
+            let icon_width = scale(44).min(width / 8);
+            let key_width = scale(260).min(width / 2);
+            let columns = [
+                ("", icon_width),
+                (language.text("Shortcut", "Клавиши"), key_width),
+                (
+                    language.text("Action", "Действие"),
+                    (width - icon_width - key_width - scale(20)).max(1),
+                ),
+            ];
+            for (index, (caption, width)) in columns.iter().enumerate() {
+                let mut text = wide(caption);
+                let column = ListColumn {
+                    mask: 0x000f,
+                    format: 0,
+                    width: *width,
+                    text: text.as_mut_ptr(),
+                    subitem: index as i32,
+                    ..std::mem::zeroed()
+                };
+                if SendMessageW(list, 0x1061, index, (&column as *const ListColumn) as isize) == -1
+                {
+                    return Err("could not insert a shortcut table column".into());
+                }
+            }
+            for (row_index, row) in help_rows(language).iter().enumerate() {
+                for (column, text) in [row.emoji, row.keys.as_str(), row.description]
+                    .iter()
+                    .enumerate()
+                {
+                    let mut text = wide(text);
+                    let item = ListItem {
+                        mask: 1,
+                        item: row_index as i32,
+                        subitem: column as i32,
+                        text: text.as_mut_ptr(),
+                        ..std::mem::zeroed()
+                    };
+                    let message = if column == 0 { 0x104d } else { 0x1074 };
+                    let result = SendMessageW(
+                        list,
+                        message,
+                        row_index,
+                        (&item as *const ListItem) as isize,
+                    );
+                    if (column == 0 && result == -1) || (column != 0 && result == 0) {
+                        return Err("could not insert a shortcut table cell".into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn toggle(&mut self, desktops: &DesktopManager) -> Result<(), String> {
+        // SAFETY: window queries do not transfer ownership or dereference the HWND.
+        let foreground = unsafe { GetForegroundWindow() };
+        if !self.hwnd.is_null() {
+            match desktops.contains(self.hwnd) {
+                Some(false) => self.destroy(),
+                None => {
+                    self.hide(desktops, false);
+                    return Err("could not determine the panel's desktop".into());
+                }
+                Some(true) => {
+                    if unsafe { IsWindowVisible(self.hwnd) } != 0 {
+                        self.hide(desktops, true);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        // SAFETY: get the foreground monitor; Win32 validates the handle.
+        let monitor = unsafe { MonitorFromWindow(foreground, 2) };
+        let area = monitor_area(monitor as isize).ok_or("could not locate the active monitor")?;
+        self.create(area)?;
+        // SAFETY: move only our hidden panel to the target monitor before querying DPI.
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                null_mut(),
+                area.left,
+                area.top,
+                1,
+                1,
+                0x0004 | 0x0010,
+            );
+        }
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96);
+        let scale = |value: i32| value * dpi as i32 / 96;
+        let width = scale(720).min((area.width() - scale(32)).max(1));
+        let height = scale(600).min((area.height() - scale(32)).max(1));
+        // SAFETY: size and center our own still-hidden window.
+        if unsafe {
+            SetWindowPos(
+                self.hwnd,
+                null_mut(),
+                area.left + (area.width() - width) / 2,
+                area.top + (area.height() - height) / 2,
+                width,
+                height,
+                0x0004 | 0x0010,
+            )
+        } == 0
+        {
+            return Err(last_error("could not position the shortcut panel"));
+        }
+        // SAFETY: returns the current user's display-language identifier.
+        self.populate(
+            Language::from_langid(unsafe { GetUserDefaultUILanguage() }),
+            dpi,
+        )?;
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(foreground, &mut pid);
+        }
+        self.previous = (!foreground.is_null()).then_some(WindowId {
+            hwnd: foreground as isize,
+            pid,
+        });
+        // SAFETY: explicit hotkey invocation permits activating our own tool window.
+        unsafe {
+            ShowWindow(self.hwnd, 5);
+            if SetForegroundWindow(self.hwnd) == 0 {
+                ShowWindow(self.hwnd, 0);
+                return Err("Windows rejected activation of the shortcut panel".into());
+            }
+            SetFocus(self.children[1]);
+        }
+        Ok(())
+    }
+
+    fn dismiss_key(&mut self, message: &Msg, desktops: &DesktopManager) -> bool {
+        if self.hwnd.is_null() || message.message != 0x0100 || message.wparam != 0x1b {
+            return false;
+        }
+        // SAFETY: GetAncestor validates the message HWND; GA_ROOT includes children.
+        if unsafe { GetAncestor(message.hwnd, 2) } != self.hwnd {
+            return false;
+        }
+        self.hide(desktops, true);
+        true
+    }
+
+    fn hide(&mut self, desktops: &DesktopManager, restore: bool) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        // SAFETY: we own the panel; hiding it never affects managed application windows.
+        unsafe {
+            ShowWindow(self.hwnd, 0);
+        }
+        if let Some(previous) = self
+            .previous
+            .take()
+            .filter(|id| restore && id.live() && desktops.contains(id.handle()) == Some(true))
+        {
+            // SAFETY: an explicit dismissal restores only a live current-desktop window.
+            unsafe {
+                SetForegroundWindow(previous.handle());
+            }
+        }
+    }
+
+    fn destroy(&mut self) {
+        // SAFETY: destroying the parent destroys its children; fonts are released afterwards.
+        unsafe {
+            if !self.hwnd.is_null() {
+                DestroyWindow(self.hwnd);
+            }
+            for font in self.fonts {
+                if !font.is_null() {
+                    DeleteObject(font);
+                }
+            }
+        }
+        self.hwnd = null_mut();
+        self.children = [null_mut(); 3];
+        self.fonts = [null_mut(); 2];
+        self.previous = None;
+    }
+}
+
+impl Drop for HelpWindow {
+    fn drop(&mut self) {
+        self.destroy();
+    }
+}
+
 unsafe extern "system" fn event_callback(
     _hook: Handle,
     event: u32,
@@ -746,6 +1218,7 @@ pub fn run() -> Result<(), String> {
     }
     // Declared after resources so the interface is released before COM teardown.
     let desktops = DesktopManager::new()?;
+    let mut help = HelpWindow::default();
     // SAFETY: Msg is a Win32 POD; PeekMessage creates this thread's message queue.
     let mut msg: Msg = unsafe { std::mem::zeroed() };
     unsafe {
@@ -783,11 +1256,20 @@ pub fn run() -> Result<(), String> {
         if result == 0 {
             break;
         }
+        if help.dismiss_key(&msg, &desktops) {
+            continue;
+        }
         match msg.message {
-            WM_HOTKEY => {
+            WM_HOTKEY if msg.hwnd.is_null() => {
                 if let Some(&(_, _, action)) = BINDINGS.get(msg.wparam) {
                     if matches!(action, Action::Exit) {
                         break;
+                    }
+                    if matches!(action, Action::Help) {
+                        if let Err(error) = help.toggle(&desktops) {
+                            eprintln!("Organazio: {error}");
+                        }
+                        continue;
                     }
                     state.command(action, &desktops);
                 }
@@ -813,7 +1295,9 @@ pub fn run() -> Result<(), String> {
                     state.dirty = true;
                 }
             }
-            WM_TIMER if msg.wparam == resources.timer => state.refresh(&desktops),
+            WM_TIMER if msg.hwnd.is_null() && msg.wparam == resources.timer => {
+                state.refresh(&desktops)
+            }
             _ => {
                 // SAFETY: standard dispatch, including internal COM messages.
                 unsafe {
@@ -831,25 +1315,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hotkeys_have_unique_combinations_and_emergency_controls() {
-        let mut combinations = HashSet::new();
-        for &(modifiers, key, _) in BINDINGS {
-            assert!(combinations.insert((modifiers, key)));
-        }
-        assert!(BINDINGS
-            .iter()
-            .any(|&(m, k, a)| m == (ALT | SHIFT) && k == b'E' as u32 && matches!(a, Action::Exit)));
-        assert!(BINDINGS.iter().any(|&(m, k, a)| m == (ALT | SHIFT)
-            && k == b'P' as u32
-            && matches!(a, Action::TogglePause)));
-    }
-
-    #[test]
     fn ffi_structures_match_windows_abi() {
         assert_eq!(size_of::<Guid>(), 16);
         assert_eq!(size_of::<Rect>(), 16);
         assert_eq!(size_of::<MonitorInfo>(), 40);
         assert_eq!(size_of::<DesktopVtable>(), 6 * size_of::<usize>());
+        assert_eq!(
+            size_of::<ListColumn>(),
+            if cfg!(target_pointer_width = "64") {
+                56
+            } else {
+                44
+            }
+        );
+        assert_eq!(
+            size_of::<ListItem>(),
+            if cfg!(target_pointer_width = "64") {
+                88
+            } else {
+                60
+            }
+        );
+        assert_eq!(
+            size_of::<WindowClass>(),
+            if cfg!(target_pointer_width = "64") {
+                72
+            } else {
+                40
+            }
+        );
         assert_eq!(
             size_of::<Msg>(),
             if cfg!(target_pointer_width = "64") {
