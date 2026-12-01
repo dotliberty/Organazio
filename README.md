@@ -5,9 +5,9 @@
 <h1 align="center">Organazio</h1>
 <p align="center">A small native Windows tiling manager. Real Windows desktops. No webview.</p>
 
-**Version 1.2.3.** Written in Rust using Win32, DWM, and the documented `IVirtualDesktopManager` API. One process, no GUI framework, no third-party Rust dependencies, no custom compositor, and no replacement desktop system. Virtual-desktop compatibility still has the limitations described below; a version number is not a stability guarantee.
+**Unreleased 1.3.0.** Written in Rust using Win32, DWM, and the documented `IVirtualDesktopManager` API. One process, no GUI framework, no third-party Rust dependencies, no custom compositor, and no replacement desktop system. Virtual-desktop compatibility still has the limitations described below; a version number is not a stability guarantee. The latest published version is [1.2.3](https://github.com/dotliberty/Organazio/releases/tag/v1.2.3).
 
-Organazio arranges eligible windows into an even grid on each monitor of the current native Windows virtual desktop. It provides GlazeWM-style directional controls without hiding windows to imitate workspaces.
+Organazio arranges eligible windows into an initially even grid on each monitor of the current native Windows virtual desktop. Version 1.3 adds manual resize proportions. It provides GlazeWM-style directional controls without hiding windows to imitate workspaces.
 
 ## Download and run
 
@@ -75,7 +75,15 @@ Current desktop identity is derived from the foreground window. System UI, trans
 
 Pinned windows, Explorer restarts, mixed-DPI monitors, monitor disconnection, application minimum sizes, and elevated windows still need systematic manual testing. A successful process launch is not a completed compatibility test. CPU and memory consumption have not been benchmarked.
 
-There is no persisted layout, configurable application exclusion list, manual grid proportions, resize mode, keyboard monitor transfer, IPC, configuration UI, custom desktop shortcuts, or full GlazeWM command compatibility. Resizable unowned dialogs may enter the grid. A broken COM connection may require restarting Organazio.
+There is no persisted layout, configurable application exclusion list, keyboard resize mode, keyboard monitor transfer, IPC, configuration UI, custom desktop shortcuts, or full GlazeWM command compatibility. Resizable unowned dialogs may enter the grid. A broken COM connection may require restarting Organazio.
+
+### Manual resize adaptation (1.3)
+
+Resize a tiled window using its normal border or corner. After the gesture ends, the next stabilized layout redistributes space instead of restoring equal cells. A horizontal resize moves one internal boundary between adjacent cells in that row; a vertical resize moves one internal boundary between whole rows. A corner can change both. The active gesture is never overridden. Plain movement does not change proportions, and an outer screen edge cannot expand the work area.
+
+Proportions belong to slots in each native desktop/monitor group and remain in memory. Focus and swap use the same adapted geometry; swapping windows keeps slot proportions. A change in eligible group membership resets that group to an even grid. Floating, minimized, maximized, paused, ambiguous-desktop, cross-monitor, and interrupted gestures do not train the layout. Work-area changes during a gesture discard that gesture. A 64-physical-pixel cell floor where space permits prevents collapsing a neighboring cell; this is not application-specific minimum-size discovery. Applications that reject a requested size remain a compatibility limitation.
+
+This iteration intentionally does not resize neighbors live during the gesture, discover every application's minimum sizes, persist layouts across restarts, or add polling/threads/hooks. Windows' existing move/size WinEvents delimit the gesture, and the existing 250 ms stabilization timer applies the result after release.
 
 ## Startup
 
@@ -148,7 +156,11 @@ The implementation stays in one package. No plugin engine or unnecessary abstrac
 
 ### Contracts and reuse
 
-- `grid(area, count, gap) -> Vec<Rect>` is deterministic, platform-independent integer geometry. It clamps gaps and rejects impossible density rather than returning invalid windows. All layout operations share it.
+- `grid(area, count, gap) -> Vec<Rect>` creates equal initial proportions through `GridLayout::new(count).cells(area, gap)`. The UI continues to use this helper; managed groups retain their own `GridLayout`.
+- `GridLayout::cells(area, gap)` deterministically partitions rows and each row's columns using integer weights, fills incomplete final rows, clamps gaps, and rejects impossible density. Focus, swap, and layout application all use these same cells.
+- `GridLayout::resize(area, index, before, after, gap) -> bool` converts a completed size change into at most one internal column seam and one row seam. It ignores translation-only changes, clamps transfers to the adjacent pair and a protective size floor, and stores pixel-derived weights rather than desktop coordinates. It does not know HWNDs or move windows.
+- `Group::reconcile(observed)` shares the existing stable ordering helper and resets proportions only when membership changes; swaps leave proportions intact. One map owns order and proportions together for each `(desktop GUID, monitor)`.
+- `State::begin_interaction(hwnd, desktops)` captures a resize candidate only from a successfully applied, stable current group, including HWND/PID, desktop, monitor, work area, slot order, and initial visible bounds. `finish_interaction` validates the same context again before adopting the final bounds. These methods only update state; the stabilized refresh performs movement.
 - `neighbor(rects, index, direction) -> Option<usize>` selects a directional neighbor by center distance with a cross-axis penalty. Both focus and swapping share this function.
 - `reconcile(order, observed)` preserves the relative order of surviving windows, appends new ones, and drops absent ones. It is called independently for each desktop/monitor pair.
 - `DesktopManager::new/current/contains/desktop` wraps the documented COM interface on the message-loop thread. Unknown membership is never interpreted as permission to move a window.
@@ -181,6 +193,8 @@ The implementation stays in one package. No plugin engine or unnecessary abstrac
 - `build.rs` reads the checked-in ICO, validates its directory and bounds, packages its images and group directory into a standard Windows `.res`, and passes it to the linker. It also embeds a small Common Controls v6 manifest so native table controls use the themed Windows implementation. The build remains dependency-free and does not need a resource compiler. The executable currently uses the simplified vector icon; the README uses the owner's separate illustration.
 
 ### Safety review
+
+The 1.3 design keeps the existing files: `model.rs` gains weighted grid geometry and exhaustive pure resize tests, while `windows.rs` replaces separate ordering entries with group-owned order/layout and records validated gesture context. `shortcuts.rs`, `theme.rs`, and the native panel remain unchanged. Review: do not infer resizing from ordinary location events or from size changes generated by layout itself. Only a matching system move/size start/end pair can adopt proportions, and only on the same live HWND/PID, desktop, monitor, area, unchanged membership/order, with no pause/maximize/minimize in between. Destroy and pause invalidate the candidate. A release/cancellation with unchanged dimensions must preserve weights. Existing desktop rechecks, DWM frame correction, snapshot stabilization, and non-activating positioning remain mandatory. Test pure geometry, all four edges/corners, uneven rows, clamping, cumulative resizes, context invalidation, and adapted focus/swap; do not exercise live user-window resizing or deploy/publish without approval.
 
 The 1.2.3 design changes no file structure: `windows.rs` owns compact placement and painting, while the existing `model::grid` supplies two equal-width columns and `shortcuts::MENU_ACTIONS` retains the three stable command IDs. `layout` positions only the first two actions in the Home row and positions Exit separately on both pages. `draw_tile` uses an inline icon/label for those actions, an arrow for Back, and a × for Exit while retaining localized accessible Exit text. `populate` reserves heading space for corner controls. Review: the corner × dispatches the existing `Action::Exit` through the same immediate-dismissal path; `WM_CLOSE`, Esc, capture cleanup, cursor centering, automatic themes, and localization do not change. Native tests must cover small row dimensions, equal full-width columns, heading/Exit separation, page visibility, accessible Exit text, button-command routing, and hidden rendering. Do not execute Exit against the user's live manager as a test or publish 1.2.3 without separate approval.
 
