@@ -412,7 +412,7 @@ unsafe fn window_style(hwnd: Hwnd, index: i32) -> u32 {
 }
 
 unsafe fn set_window_style(hwnd: Hwnd, index: i32, value: u32) -> bool {
-    // SAFETY: используются только существующие ненулевые style/ex-style наших HWND.
+    // SAFETY: our HWNDs have nonzero style/ex-style values, so zero reports failure.
     #[cfg(target_pointer_width = "64")]
     unsafe {
         SetWindowLongPtrW(hwnd, index, value as isize) != 0
@@ -935,7 +935,7 @@ impl State {
                 let Some(target) = floating_rect(window.area, before) else {
                     return;
                 };
-                // SAFETY: читается стиль проверенного текущего окна.
+                // SAFETY: read the style of the validated current window.
                 let original_topmost = unsafe { window_style(foreground, -20) } & 8 != 0;
                 if position_with_layer(window.id, target, Some(true)) {
                     self.floating.insert(window.id, original_topmost);
@@ -989,7 +989,7 @@ impl Drop for State {
 }
 
 fn set_topmost(id: WindowId, topmost: bool) -> bool {
-    // SAFETY: HWND/PID проверяется перед изменением только Z-порядка.
+    // SAFETY: validate HWND/PID before changing only the window's Z-order.
     id.live()
         && unsafe {
             SetWindowPos(
@@ -1284,7 +1284,7 @@ unsafe fn draw_wordmark(item: &DrawItem, theme: &PanelTheme) {
 }
 
 unsafe fn paint_text(dc: Handle, text: &str, mut rect: Rect, font: Handle, color: u32, flags: u32) {
-    // SAFETY: DC/шрифт заимствованы на время нативной отрисовки.
+    // SAFETY: the DC and font are borrowed for this native drawing operation.
     unsafe {
         SelectObject(dc, font);
         SetTextColor(dc, color);
@@ -1301,7 +1301,7 @@ unsafe fn paint_text(dc: Handle, text: &str, mut rect: Rect, font: Handle, color
 }
 
 unsafe fn rounded_frame(dc: Handle, rect: Rect, color: u32, radius: i32) {
-    // SAFETY: стоковые pen/brush не принадлежат painter.
+    // SAFETY: stock pens and brushes are not owned by the painter.
     unsafe {
         SelectObject(dc, GetStockObject(19));
         SelectObject(dc, GetStockObject(5)); // NULL_BRUSH
@@ -1701,7 +1701,7 @@ unsafe extern "system" fn panel_procedure(
 #[derive(Default)]
 struct PanelWindow {
     hwnd: Hwnd,
-    children: [Hwnd; 3], // Логотип, справка, заголовок.
+    children: [Hwnd; 3], // Wordmark, shortcuts, title.
     fonts: [Handle; 3],
     font_dpi: u32,
     buttons: [Hwnd; 5],
@@ -1752,7 +1752,7 @@ fn register_ui_class(
     name: &[u16],
     procedure: unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize,
 ) -> Result<Handle, String> {
-    // SAFETY: нативный класс использует статическую процедуру и копирует имя.
+    // SAFETY: the native class uses a static procedure and copies its name.
     unsafe {
         let instance = GetModuleHandleW(null());
         let class = WindowClass {
@@ -1786,7 +1786,7 @@ unsafe extern "system" fn startup_procedure(
         }
         if message == 0x0010 {
             return 0;
-        } // Только подтверждение готовности или выход менеджера.
+        } // Only readiness confirmation or manager exit closes this window.
         if message == 0x0021 {
             return 3;
         } // MA_NOACTIVATE
@@ -2136,7 +2136,7 @@ impl PanelWindow {
 
     fn populate(&mut self, language: Language, dpi: u32) -> Result<(), String> {
         self.ensure_fonts(dpi)?;
-        // SAFETY: нативные подписи доступны средствам доступности и копируются Windows.
+        // SAFETY: Windows copies the native labels and exposes them to accessibility tools.
         unsafe {
             SetWindowTextW(self.children[0], wide("Organazio").as_ptr());
             SetWindowTextW(

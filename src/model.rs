@@ -136,7 +136,7 @@ impl GridLayout {
         self.columns.iter().map(Vec::len).sum()
     }
 
-    /// Выделить слоту полную полосу, сохраняя порядок остальных слотов.
+    /// Give a slot a full strip while preserving the other slots' order.
     pub fn promote(
         &mut self,
         area: Rect,
@@ -199,7 +199,7 @@ impl GridLayout {
         true
     }
 
-    /// Обычное движение и небольшой resize не меняют топологию.
+    /// Translation and small resizes leave the topology unchanged.
     pub fn promotion_direction(
         &self,
         area: Rect,
@@ -483,7 +483,7 @@ pub fn reconcile<T: Copy + Eq>(order: &mut Vec<T>, observed: &[T]) {
     }
 }
 
-/// Плавающее окно не увеличивается, помещается в рабочую область и центрируется.
+/// Center the floating window within the work area without enlarging it.
 pub fn floating_rect(work: Rect, current: Rect) -> Option<Rect> {
     if current.width() <= 0 || current.height() <= 0 {
         return None;
@@ -503,7 +503,7 @@ pub struct StartupGate {
 }
 
 impl StartupGate {
-    /// Секунда успешных проверок; разрыв наблюдений не считается успехом.
+    /// Require one second of successful checks; gaps do not count as success.
     pub fn observe(&mut self, now_ms: u64, successful: bool) -> bool {
         let interrupted = self
             .previous
