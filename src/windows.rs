@@ -26,7 +26,7 @@ const WM_PANEL_COMMAND: u32 = 0x8003;
 const WM_PANEL_LAYOUT: u32 = 0x8004;
 const MENU_ID: usize = 100;
 const BACK_ID: usize = MENU_ID + MENU_ACTIONS.len();
-const DISMISS_ID: usize = BACK_ID + 1;
+const ESC_ID: usize = BACK_ID + 1;
 const HOME_SIZE: (i32, i32) = (640, 400);
 const KEYS_SIZE: (i32, i32) = (1100, 720);
 const STATIC_ID: usize = 200;
@@ -408,6 +408,18 @@ unsafe fn window_style(hwnd: Hwnd, index: i32) -> u32 {
     // SAFETY: use the corresponding 32-bit function on x86.
     unsafe {
         GetWindowLongW(hwnd, index) as u32
+    }
+}
+
+unsafe fn set_window_style(hwnd: Hwnd, index: i32, value: u32) -> bool {
+    // SAFETY: используются только существующие ненулевые style/ex-style наших HWND.
+    #[cfg(target_pointer_width = "64")]
+    unsafe {
+        SetWindowLongPtrW(hwnd, index, value as isize) != 0
+    }
+    #[cfg(target_pointer_width = "32")]
+    unsafe {
+        SetWindowLongW(hwnd, index, value as i32) != 0
     }
 }
 
@@ -1127,6 +1139,8 @@ struct PanelTheme {
     colors: Cell<Palette>,
     background: Cell<Handle>,
     header: Cell<Handle>,
+    cutout: Cell<Handle>,
+    transparent: Cell<bool>,
     dark: Cell<bool>,
     system_colors: Cell<bool>,
     key_font: Cell<Handle>,
@@ -1136,6 +1150,14 @@ struct PanelTheme {
 }
 
 impl PanelTheme {
+    fn surface(&self) -> Handle {
+        if self.transparent.get() {
+            self.cutout.get()
+        } else {
+            self.background.get()
+        }
+    }
+
     fn outline(&self) -> u32 {
         if self.system_colors.get() {
             self.colors.get().text
@@ -1157,13 +1179,17 @@ impl PanelTheme {
         unsafe {
             let background = CreateSolidBrush(colors.background);
             let header = CreateSolidBrush(colors.header);
-            if background.is_null() || header.is_null() {
+            let cutout = CreateSolidBrush(colors.transparency_key());
+            if background.is_null() || header.is_null() || cutout.is_null() {
                 let error = last_error("could not create appearance brushes");
                 if !background.is_null() {
                     DeleteObject(background);
                 }
                 if !header.is_null() {
                     DeleteObject(header);
+                }
+                if !cutout.is_null() {
+                    DeleteObject(cutout);
                 }
                 return Err(error);
             }
@@ -1173,6 +1199,7 @@ impl PanelTheme {
             for old in [
                 self.background.replace(background),
                 self.header.replace(header),
+                self.cutout.replace(cutout),
             ] {
                 if !old.is_null() {
                     DeleteObject(old);
@@ -1187,7 +1214,7 @@ impl Drop for PanelTheme {
     fn drop(&mut self) {
         // SAFETY: the owner destroys all HWNDs before releasing the last Rc.
         unsafe {
-            for brush in [self.background.get(), self.header.get()] {
+            for brush in [self.background.get(), self.header.get(), self.cutout.get()] {
                 if !brush.is_null() {
                     DeleteObject(brush);
                 }
@@ -1216,18 +1243,20 @@ unsafe fn draw_wordmark(item: &DrawItem, theme: &PanelTheme) {
         if saved == 0 {
             return;
         }
-        FillRect(item.dc, &item.rect, theme.background.get());
+        FillRect(item.dc, &item.rect, theme.surface());
         let dpi = GetDpiForWindow(item.hwnd).max(96) as i32;
         let columns = WORDMARK.len() as i32 * 5 - 1;
-        let shadow = (dpi / 96).max(1);
+        let stroke = (dpi / 96).max(1);
         let cx = (7 * dpi / 96)
-            .min((item.rect.width() - shadow) / columns)
+            .min((item.rect.width() - 2 * stroke) / columns)
             .max(1);
-        let cy = (6 * dpi / 96).min((item.rect.height() - shadow) / 7).max(1);
-        let left = item.rect.left + (item.rect.width() - columns * cx - shadow) / 2;
-        let top = item.rect.top + (item.rect.height() - 7 * cy - shadow) / 2;
-        for (offset, color) in [
-            (shadow, theme.colors.get().header),
+        let cy = (6 * dpi / 96)
+            .min((item.rect.height() - 2 * stroke) / 7)
+            .max(1);
+        let left = item.rect.left + (item.rect.width() - columns * cx) / 2;
+        let top = item.rect.top + (item.rect.height() - 7 * cy) / 2;
+        for (outline, color) in [
+            (stroke, theme.colors.get().wordmark_outline()),
             (0, theme.colors.get().text),
         ] {
             SetDCBrushColor(item.dc, color);
@@ -1237,13 +1266,13 @@ unsafe fn draw_wordmark(item: &DrawItem, theme: &PanelTheme) {
                         if bits & (1 << (3 - column)) == 0 {
                             continue;
                         }
-                        let x = left + (index as i32 * 5 + column) * cx + offset;
-                        let y = top + row as i32 * cy + offset;
+                        let x = left + (index as i32 * 5 + column) * cx;
+                        let y = top + row as i32 * cy;
                         let rect = Rect {
-                            left: x,
-                            top: y,
-                            right: x + cx,
-                            bottom: y + cy,
+                            left: x - outline,
+                            top: y - outline,
+                            right: x + cx + outline,
+                            bottom: y + cy + outline,
                         };
                         FillRect(item.dc, &rect, GetStockObject(18));
                     }
@@ -1382,28 +1411,66 @@ unsafe fn draw_shortcuts(item: &DrawItem, theme: &PanelTheme) {
     }
 }
 
-unsafe fn draw_hint(item: &DrawItem, theme: &PanelTheme) {
+unsafe fn button_surface(item: &DrawItem, theme: &PanelTheme) {
+    unsafe {
+        FillRect(item.dc, &item.rect, theme.surface());
+        let active = item.state & (1 | 0x10 | 0x40) != 0;
+        SelectObject(
+            item.dc,
+            if active {
+                theme.header.get()
+            } else {
+                theme.background.get()
+            },
+        );
+        SelectObject(item.dc, GetStockObject(19));
+        SetDCPenColor(
+            item.dc,
+            if active {
+                theme.colors.get().text
+            } else {
+                theme.outline()
+            },
+        );
+        let radius = (10 * GetDpiForWindow(item.hwnd).max(96) as i32 / 96).max(2);
+        RoundRect(
+            item.dc,
+            item.rect.left,
+            item.rect.top,
+            item.rect.right,
+            item.rect.bottom,
+            radius,
+            radius,
+        );
+    }
+}
+
+unsafe fn draw_escape(item: &DrawItem, theme: &PanelTheme) {
     unsafe {
         let saved = SaveDC(item.dc);
         if saved == 0 {
             return;
         }
-        FillRect(item.dc, &item.rect, theme.background.get());
+        button_surface(item, theme);
         let mut text = [0u16; 64];
         let length = GetWindowTextW(item.hwnd, text.as_mut_ptr(), 64) as usize;
-        let scale = (item.rect.height() * 96 / 32).max(1);
+        let scale = (item.rect.height() * 96 / 40).max(1);
+        let s = |n| n * scale / 96;
         let key = Rect {
-            right: 56 * scale / 96,
-            ..item.rect
+            left: item.rect.left + s(12),
+            top: item.rect.top + s(8),
+            right: item.rect.left + s(64),
+            bottom: item.rect.bottom - s(8),
         };
         draw_key(item.dc, "Esc", key, theme, scale);
         let label = Rect {
-            left: key.right + 12 * scale / 96,
+            left: item.rect.left + s(76),
             ..item.rect
         };
+        let caption = String::from_utf16_lossy(&text[..length]);
         paint_text(
             item.dc,
-            &String::from_utf16_lossy(&text[..length]),
+            caption.strip_prefix("Esc — ").unwrap_or(&caption),
             label,
             SendMessageW(item.hwnd, 0x0031, 0, 0) as Handle,
             theme.colors.get().text,
@@ -1461,32 +1528,17 @@ unsafe fn draw_menu_icon(dc: Handle, rect: Rect, action: Action, resumed: bool, 
 unsafe fn draw_tile(item: &DrawItem, theme: &PanelTheme) {
     // SAFETY: WM_DRAWITEM borrows this DC; SaveDC/RestoreDC preserve its state.
     unsafe {
+        if item.control_id as usize == ESC_ID {
+            draw_escape(item, theme);
+            return;
+        }
         let saved = SaveDC(item.dc);
         if saved == 0 {
             return;
         }
         let colors = theme.colors.get();
-        let active = item.state & (1 | 0x10 | 0x40) != 0;
         let back = item.control_id as usize == BACK_ID;
-        let dismiss = item.control_id as usize == DISMISS_ID;
-        let corner = back || dismiss;
-        FillRect(
-            item.dc,
-            &item.rect,
-            if active {
-                theme.header.get()
-            } else {
-                theme.background.get()
-            },
-        );
-        if !corner || active || back {
-            rounded_frame(
-                item.dc,
-                item.rect,
-                if active { colors.text } else { theme.outline() },
-                10,
-            );
-        }
+        button_surface(item, theme);
         SetTextColor(item.dc, colors.text);
         SetBkMode(item.dc, 1);
         let font = SendMessageW(item.hwnd, 0x0031, 0, 0) as Handle;
@@ -1494,15 +1546,15 @@ unsafe fn draw_tile(item: &DrawItem, theme: &PanelTheme) {
             SelectObject(item.dc, font);
         }
         let mut text = [0u16; 64];
-        let length = if corner {
-            text[0] = if dismiss { '×' } else { '←' } as u16;
+        let length = if back {
+            text[0] = '←' as u16;
             1
         } else {
             GetWindowTextW(item.hwnd, text.as_mut_ptr(), text.len() as i32)
         };
         let dpi = GetDpiForWindow(item.hwnd).max(96) as i32;
         let mut label = item.rect;
-        if !corner {
+        if !back {
             label.left += 64 * dpi / 96;
             label.right -= 12 * dpi / 96;
         }
@@ -1513,7 +1565,7 @@ unsafe fn draw_tile(item: &DrawItem, theme: &PanelTheme) {
             &mut label,
             0x0001 | 0x0004 | 0x0020 | 0x0800,
         );
-        if !corner {
+        if !back {
             if let Some(action) = (item.control_id as usize)
                 .checked_sub(MENU_ID)
                 .and_then(|i| MENU_ACTIONS.get(i))
@@ -1590,7 +1642,6 @@ unsafe extern "system" fn panel_procedure(
                     if item.control_type == 5 {
                         match item.control_id as usize - STATIC_ID {
                             1 => draw_shortcuts(item, theme),
-                            2 => draw_hint(item, theme),
                             _ => draw_wordmark(item, theme),
                         }
                         return 1;
@@ -1599,7 +1650,7 @@ unsafe extern "system" fn panel_procedure(
                 if message == 0x0014 {
                     let mut rect = Rect::default();
                     GetClientRect(hwnd, &mut rect);
-                    FillRect(wparam as Handle, &rect, theme.background.get());
+                    FillRect(wparam as Handle, &rect, theme.surface());
                     if theme.shortcut_page.get() {
                         let dc = wparam as Handle;
                         let saved = SaveDC(dc);
@@ -1616,9 +1667,16 @@ unsafe extern "system" fn panel_procedure(
                 }
                 if message == 0x0138 {
                     SetTextColor(wparam as Handle, theme.colors.get().text);
-                    SetBkColor(wparam as Handle, theme.colors.get().background);
+                    SetBkColor(
+                        wparam as Handle,
+                        if theme.transparent.get() {
+                            theme.colors.get().transparency_key()
+                        } else {
+                            theme.colors.get().background
+                        },
+                    );
                     SetBkMode(wparam as Handle, 1);
-                    return theme.background.get() as isize;
+                    return theme.surface() as isize;
                 }
             }
         }
@@ -1643,7 +1701,7 @@ unsafe extern "system" fn panel_procedure(
 #[derive(Default)]
 struct PanelWindow {
     hwnd: Hwnd,
-    children: [Hwnd; 4], // Логотип, справка, подсказка Esc, заголовок.
+    children: [Hwnd; 3], // Логотип, справка, заголовок.
     fonts: [Handle; 3],
     font_dpi: u32,
     buttons: [Hwnd; 5],
@@ -1744,7 +1802,7 @@ unsafe extern "system" fn startup_procedure(
             if message == 0x0014 {
                 let mut rect = Rect::default();
                 GetClientRect(hwnd, &mut rect);
-                FillRect(wparam as Handle, &rect, (*theme).background.get());
+                FillRect(wparam as Handle, &rect, (*theme).surface());
                 return 1;
             }
         }
@@ -1794,6 +1852,7 @@ impl StartupWindow {
             clock: Instant::now(),
         };
         let (appearance, colors) = system_appearance();
+        window.theme.transparent.set(true);
         window.theme.update(appearance, colors)?;
         let name = wide("Organazio.Startup");
         let instance = register_ui_class(&name, startup_procedure)?;
@@ -1825,8 +1884,8 @@ impl StartupWindow {
             SetWindowLongPtrW(window.hwnd, -21, Rc::as_ptr(&window.theme) as isize);
             #[cfg(target_pointer_width = "32")]
             SetWindowLongW(window.hwnd, -21, Rc::as_ptr(&window.theme) as i32);
-            if SetLayeredWindowAttributes(window.hwnd, 0, 255, 2) == 0 {
-                return Err(last_error("could not enable startup mouse passthrough"));
+            if SetLayeredWindowAttributes(window.hwnd, colors.transparency_key(), 255, 1) == 0 {
+                return Err(last_error("could not enable startup transparency"));
             }
             let dpi = GetDpiForWindow(window.hwnd).max(96) as i32;
             let rect = centered_rect(area, (420 * dpi / 96, 112 * dpi / 96))
@@ -1870,7 +1929,16 @@ impl StartupWindow {
 
     fn refresh_theme(&self) -> Result<(), String> {
         let (appearance, colors) = system_appearance();
-        if self.theme.update(appearance, colors)? {
+        self.apply_theme(appearance, colors)
+    }
+
+    fn apply_theme(&self, appearance: Theme, colors: Palette) -> Result<(), String> {
+        let changed = self.theme.update(appearance, colors)?;
+        if unsafe { SetLayeredWindowAttributes(self.hwnd, colors.transparency_key(), 255, 1) } == 0
+        {
+            return Err(last_error("could not update startup transparency"));
+        }
+        if changed {
             unsafe {
                 InvalidateRect(self.hwnd, null(), 1);
                 InvalidateRect(self.wordmark, null(), 1);
@@ -1947,7 +2015,7 @@ impl PanelWindow {
             SetWindowLongW(self.hwnd, -21, Rc::as_ptr(&theme) as i32);
             self.theme = Some(theme);
             for index in 0..self.children.len() {
-                let extra = if index < 3 { 0x000d } else { 0 };
+                let extra = if index < 2 { 0x000d } else { 0 };
                 self.children[index] = CreateWindowExW(
                     0,
                     wide("STATIC").as_ptr(),
@@ -2005,6 +2073,11 @@ impl PanelWindow {
         let changed = theme.update(appearance, colors)?;
         // SAFETY: HWNDs remain owned; list messages carry COLORREF values, not pointers.
         unsafe {
+            if theme.transparent.get()
+                && SetLayeredWindowAttributes(self.hwnd, colors.transparency_key(), 255, 1) == 0
+            {
+                return Err(last_error("could not update menu transparency"));
+            }
             if changed {
                 let dark = i32::from(appearance == Theme::Dark);
                 DwmSetWindowAttribute(self.hwnd, 20, (&dark as *const i32).cast(), 4);
@@ -2066,14 +2139,8 @@ impl PanelWindow {
         // SAFETY: нативные подписи доступны средствам доступности и копируются Windows.
         unsafe {
             SetWindowTextW(self.children[0], wide("Organazio").as_ptr());
-            let hint = if self.page == Page::Home {
-                language.text("Close", "Закрыть")
-            } else {
-                language.text("Back", "Назад")
-            };
-            SetWindowTextW(self.children[2], wide(hint).as_ptr());
             SetWindowTextW(
-                self.children[3],
+                self.children[2],
                 wide(language.text("Keys", "Клавиши")).as_ptr(),
             );
             let text = help_sections(language)
@@ -2112,7 +2179,12 @@ impl PanelWindow {
             );
             SetWindowTextW(
                 self.buttons[4],
-                wide(language.text("Close panel", "Закрыть панель")).as_ptr(),
+                wide(if self.page == Page::Home {
+                    language.text("Esc — Close", "Esc — Закрыть")
+                } else {
+                    language.text("Esc — Back", "Esc — Назад")
+                })
+                .as_ptr(),
             );
         }
     }
@@ -2125,6 +2197,23 @@ impl PanelWindow {
         self.page = page;
         // SAFETY: move only our own panel; controls remain owned by it.
         unsafe {
+            let transparent = page == Page::Home;
+            let style = window_style(self.hwnd, -16) & !0x00800000;
+            let extended = window_style(self.hwnd, -20) & !0x80000;
+            if !set_window_style(
+                self.hwnd,
+                -16,
+                style | if transparent { 0 } else { 0x00800000 },
+            ) || !set_window_style(
+                self.hwnd,
+                -20,
+                extended | if transparent { 0x80000 } else { 0 },
+            ) {
+                return Err(last_error("could not switch panel surface"));
+            }
+            if let Some(theme) = &self.theme {
+                theme.transparent.set(transparent);
+            }
             let dpi = GetDpiForWindow(self.hwnd).max(96);
             let scale = |n: i32| (n * dpi as i32 / 96).max(1);
             let size = if page == Page::Home {
@@ -2144,7 +2233,7 @@ impl PanelWindow {
                 rect.top,
                 rect.width(),
                 rect.height(),
-                0x0014,
+                0x0034, // NOZORDER | NOACTIVATE | FRAMECHANGED
             ) == 0
             {
                 return Err(last_error("could not position the panel"));
@@ -2187,21 +2276,20 @@ impl PanelWindow {
             };
             if page == Page::Home {
                 place(self.children[0], 140, 32, 360, 72)?;
-                place(self.children[2], 240, 352, 200, 32)?;
+                place(self.buttons[4], 220, 344, 200, 40)?;
             } else {
                 place(self.children[0], 800, 22, 240, 48)?;
                 place(self.children[1], 24, 108, 1052, 510)?;
-                place(self.children[2], 884, 676, 200, 32)?;
-                place(self.children[3], 88, 24, 240, 44)?;
+                place(self.buttons[4], 876, 668, 200, 40)?;
+                place(self.children[2], 88, 24, 240, 44)?;
             }
             for (index, (x, y)) in [(64, 152), (352, 152), (208, 256)].iter().enumerate() {
                 place(self.buttons[index], *x, *y, 224, 64)?;
                 ShowWindow(self.buttons[index], if page == Page::Home { 8 } else { 0 });
             }
             place(self.buttons[3], 24, 24, 44, 36)?;
-            place(self.buttons[4], base.0 - 40, 16, 24, 24)?;
             ShowWindow(self.buttons[4], 8);
-            for control in [self.buttons[3], self.children[1], self.children[3]] {
+            for control in [self.buttons[3], self.children[1], self.children[2]] {
                 ShowWindow(control, if page == Page::Shortcuts { 8 } else { 0 });
             }
             self.refresh_theme()?;
@@ -2296,25 +2384,29 @@ impl PanelWindow {
         Ok(())
     }
 
+    fn escape(&mut self, desktops: &DesktopManager, paused: bool) {
+        if self.page == Page::Shortcuts {
+            if let Err(error) = self.open_home(paused) {
+                eprintln!("Organazio: {error}");
+                self.hide(desktops, true);
+            }
+        } else {
+            self.hide(desktops, true);
+        }
+    }
+
     fn dismiss_key(&mut self, message: &Msg, desktops: &DesktopManager, paused: bool) -> bool {
         if !self.owns(message) || message.message != 0x0100 {
             return false;
         }
         if message.wparam == 0x1b {
-            if self.page == Page::Shortcuts {
-                if let Err(error) = self.open_home(paused) {
-                    eprintln!("Organazio: {error}");
-                    self.hide(desktops, true);
-                }
-            } else {
-                self.hide(desktops, true);
-            }
+            self.escape(desktops, paused);
             return true;
         }
         if message.wparam == 0x0d {
             // SAFETY: only native buttons owned by this panel dispatch menu commands.
             let id = unsafe { GetDlgCtrlID(GetFocus()) } as usize;
-            if (MENU_ID..=DISMISS_ID).contains(&id) {
+            if (MENU_ID..=ESC_ID).contains(&id) {
                 unsafe {
                     PostMessageW(self.hwnd, WM_PANEL_COMMAND, id, 0);
                 }
@@ -2455,7 +2547,7 @@ impl PanelWindow {
             }
         }
         self.hwnd = null_mut();
-        self.children = [null_mut(); 4];
+        self.children = [null_mut(); 3];
         self.fonts = [null_mut(); 3];
         self.font_dpi = 0;
         self.buttons = [null_mut(); 5];
@@ -2675,8 +2767,8 @@ pub fn run() -> Result<(), String> {
                 }
             }
             WM_PANEL_COMMAND if !msg.hwnd.is_null() && msg.hwnd == panel.hwnd => {
-                if msg.wparam == DISMISS_ID {
-                    panel.hide(&desktops, true);
+                if msg.wparam == ESC_ID {
+                    panel.escape(&desktops, state.paused);
                 } else if msg.wparam == BACK_ID {
                     if let Err(error) = panel.open_home(state.paused) {
                         eprintln!("Organazio: {error}");
@@ -2851,8 +2943,8 @@ mod tests {
     #[test]
     fn panel_dismissal_is_not_a_manager_action() {
         assert_eq!(MENU_ACTIONS[2], Action::Exit);
-        assert_ne!(DISMISS_ID, BACK_ID);
-        assert!(DISMISS_ID - MENU_ID >= MENU_ACTIONS.len());
+        assert_ne!(ESC_ID, BACK_ID);
+        assert!(ESC_ID - MENU_ID >= MENU_ACTIONS.len());
         assert!(BACK_ID - MENU_ID >= MENU_ACTIONS.len());
     }
 
@@ -3159,11 +3251,8 @@ mod tests {
                 GetLayeredWindowAttributes(startup_hwnd, &mut color, &mut alpha, &mut flags),
                 0
             );
-            assert_eq!(
-                (alpha, flags),
-                (255, 2),
-                "passthrough does not dim the logo or desktop"
-            );
+            assert_eq!(flags, 1, "only exact background-key pixels are transparent");
+            assert_eq!(color, startup.theme.colors.get().transparency_key());
             SendMessageW(startup_hwnd, 0x001a, 0, 0);
             let mut appearance: Msg = std::mem::zeroed();
             assert_ne!(
@@ -3290,14 +3379,22 @@ mod tests {
             for mode in [Theme::Light, Theme::Dark] {
                 let startup = StartupWindow::create(false).unwrap();
                 let colors = Palette::for_theme(mode, Palette::default());
-                startup.theme.update(mode, colors).unwrap();
+                startup.apply_theme(mode, colors).unwrap();
                 SendMessageW(startup.hwnd, 0x0317, dc as usize, 0x001e);
-                assert_eq!(GetPixel(dc, 6, 6), colors.background);
+                assert_eq!(GetPixel(dc, 6, 6), colors.transparency_key());
                 let ink = (0..112)
                     .flat_map(|y| (0..420).map(move |x| (x, y)))
                     .filter(|&(x, y)| GetPixel(dc, x, y) == colors.text)
                     .count();
                 assert!(ink > 500, "startup wordmark must render");
+                let stroke = (0..112)
+                    .flat_map(|y| (0..420).map(move |x| (x, y)))
+                    .filter(|&(x, y)| GetPixel(dc, x, y) == colors.wordmark_outline())
+                    .count();
+                assert!(
+                    stroke > 100,
+                    "outline must follow the actual wordmark blocks"
+                );
                 assert_eq!(IsWindowVisible(startup.hwnd), 0);
                 capture.export(&format!("startup-{mode:?}.bmp"));
             }
@@ -3349,18 +3446,25 @@ mod tests {
                 GetWindowRect(panel.buttons[4], &mut exit);
                 GetWindowRect(panel.children[0], &mut heading);
                 assert!(
-                    exit.left >= heading.right,
-                    "Close panel must not overlap the heading"
+                    exit.top >= heading.bottom,
+                    "Esc footer is below the content"
                 );
                 assert!(exit.right - origin.x <= client.width());
                 assert!(exit.top - origin.y > 0);
-                assert!(exit.width() >= 16);
+                assert!(exit.width() >= 160);
+                assert!(exit.height() >= 30);
+                assert_eq!(GetDlgCtrlID(panel.buttons[4]) as usize, ESC_ID);
                 let mut exit_text = [0u16; 64];
                 let length = GetWindowTextW(panel.buttons[4], exit_text.as_mut_ptr(), 64) as usize;
                 assert_eq!(
                     String::from_utf16_lossy(&exit_text[..length]),
-                    Language::from_langid(GetUserDefaultUILanguage())
-                        .text("Close panel", "Закрыть панель")
+                    if page == Page::Home {
+                        Language::from_langid(GetUserDefaultUILanguage())
+                            .text("Esc — Close", "Esc — Закрыть")
+                    } else {
+                        Language::from_langid(GetUserDefaultUILanguage())
+                            .text("Esc — Back", "Esc — Назад")
+                    }
                 );
                 if page == Page::Home {
                     let mut first = Rect::default();
@@ -3388,6 +3492,24 @@ mod tests {
                         },
                     );
                     panel.apply_theme(mode, colors).unwrap();
+                    let transparent = page == Page::Home;
+                    assert_eq!(window_style(panel.hwnd, -20) & 0x80000 != 0, transparent);
+                    assert_eq!(window_style(panel.hwnd, -16) & 0x00800000 == 0, transparent);
+                    if transparent {
+                        let (mut color, mut alpha, mut flags) = (0, 0, 0);
+                        assert_ne!(
+                            GetLayeredWindowAttributes(
+                                panel.hwnd, &mut color, &mut alpha, &mut flags
+                            ),
+                            0
+                        );
+                        assert_eq!((color, flags), (colors.transparency_key(), 1));
+                        assert_eq!(
+                            window_style(panel.hwnd, -20) & 0x20,
+                            0,
+                            "menu buttons must not inherit whole-window mouse passthrough"
+                        );
+                    }
                     let brush = panel.theme.as_ref().unwrap().background.get();
                     panel.apply_theme(mode, colors).unwrap();
                     assert_eq!(
@@ -3410,7 +3532,11 @@ mod tests {
                     assert!(ink > 250, "{mode:?} block wordmark must render");
                     assert_eq!(
                         GetPixel(dc, 6, 6),
-                        colors.background,
+                        if transparent {
+                            colors.transparency_key()
+                        } else {
+                            colors.background
+                        },
                         "{mode:?} panel background"
                     );
                     let samples: &[(i32, i32)] = if page == Page::Shortcuts {
@@ -3421,7 +3547,11 @@ mod tests {
                     for &(x, y) in samples {
                         assert_eq!(
                             GetPixel(dc, x, y),
-                            colors.background,
+                            if transparent {
+                                colors.transparency_key()
+                            } else {
+                                colors.background
+                            },
                             "{mode:?} title/table/footer background at {x},{y}"
                         );
                     }
@@ -3444,6 +3574,20 @@ mod tests {
                             GetPixel(dc, tile.left - root.left + 3, tile.top - root.top + 3),
                             colors.background,
                             "{mode:?} tile surface"
+                        );
+                        assert_eq!(
+                            GetPixel(dc, tile.left - root.left, tile.top - root.top),
+                            colors.transparency_key(),
+                            "{mode:?} rounded tile corner must be cut out"
+                        );
+                        assert_eq!(
+                            GetPixel(
+                                dc,
+                                tile.left - root.left + 60 * dpi / 96,
+                                tile.top - root.top + tile.height() / 2
+                            ),
+                            colors.background,
+                            "button interior must remain clickable, not color-keyed"
                         );
                     }
                     capture.export(&format!(
@@ -3524,8 +3668,8 @@ mod tests {
                 Action::TogglePause
                     .menu_label(Language::from_langid(GetUserDefaultUILanguage()), true)
             );
-            for id in MENU_ID..=DISMISS_ID {
-                SendMessageW(panel.hwnd, 0x0111, id, panel.buttons[id - MENU_ID] as isize);
+            for id in MENU_ID..=ESC_ID {
+                SendMessageW(panel.buttons[id - MENU_ID], 0x00f5, 0, 0); // BM_CLICK
                 let mut command: Msg = std::mem::zeroed();
                 assert_ne!(
                     PeekMessageW(

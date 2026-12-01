@@ -46,6 +46,30 @@ pub struct Palette {
 }
 
 impl Palette {
+    pub fn transparency_key(self) -> u32 {
+        let used = [
+            self.background,
+            self.text,
+            self.header,
+            self.header_text,
+            self.outline(),
+            self.secondary(),
+        ];
+        (1..=7)
+            .map(|n| rgb(n, n + 1, n + 2))
+            .find(|color| !used.contains(color))
+            .expect("seven distinct keys cannot all match six palette colors")
+    }
+
+    pub fn wordmark_outline(self) -> u32 {
+        let brightness = (self.text & 255) + ((self.text >> 8) & 255) + ((self.text >> 16) & 255);
+        if brightness >= 384 {
+            rgb(0, 0, 0)
+        } else {
+            rgb(255, 255, 255)
+        }
+    }
+
     pub fn secondary(self) -> u32 {
         let channel = |shift: u32| {
             (2 * ((self.text >> shift) & 255u32) + ((self.background >> shift) & 255u32)) / 3
@@ -82,6 +106,46 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transparent_key_does_not_remove_objects_or_wordmark_strokes() {
+        let colliding = Palette {
+            background: rgb(1, 2, 3),
+            text: rgb(2, 3, 4),
+            header: rgb(3, 4, 5),
+            header_text: rgb(4, 5, 6),
+        };
+        for palette in [
+            Palette::for_theme(Theme::Dark, Palette::default()),
+            Palette::for_theme(Theme::Light, Palette::default()),
+            colliding,
+            Palette {
+                text: rgb(255, 0, 255),
+                ..Palette::default()
+            },
+        ] {
+            let key = palette.transparency_key();
+            assert!(![
+                palette.background,
+                palette.text,
+                palette.header,
+                palette.header_text,
+                palette.outline(),
+                palette.secondary(),
+                palette.wordmark_outline()
+            ]
+            .contains(&key));
+        }
+        assert_eq!(
+            Palette {
+                text: rgb(255, 255, 255),
+                ..Palette::default()
+            }
+            .wordmark_outline(),
+            rgb(0, 0, 0)
+        );
+        assert_eq!(Palette::default().wordmark_outline(), rgb(255, 255, 255));
+    }
 
     #[test]
     fn follows_app_preference_with_high_contrast_priority() {
