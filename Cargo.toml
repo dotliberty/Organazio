@@ -1,0 +1,12 @@
+[package]
+name = "gridwm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Минималистичный тайлинг поверх нативных рабочих столов Windows"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
