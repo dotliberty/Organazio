@@ -156,6 +156,16 @@ The implementation stays in one package. No plugin engine or unnecessary abstrac
 
 ### Contracts and reuse
 
+#### План 1.3.1: закрытие панели и интерактивная подстройка
+
+Требования: крестик на обеих страницах скрывает только панель; отдельная плитка «Выход» на главной странице завершает менеджер. Существующие горячие клавиши сохраняются. Соседи подстраиваются во время изменения размера, а окно под мышью менеджер не перемещает до окончания жеста.
+
+Файловая структура не меняется: `windows.rs` содержит команды панели, сеанс жеста и единственный Win32-таймер; `model.rs` сохраняет чистую геометрию и получает регрессионные тесты предпросмотра; `shortcuts.rs` сохраняет общий реестр действий. Версия пакета в `Cargo.toml` и `Cargo.lock` — 1.3.1.
+
+Контракты и переиспользование: `ResizeSession` хранит исходный `GridLayout`, исходные границы и последний предпросмотр. `preview(after)` всегда клонирует исходную сетку и вызывает существующий `GridLayout::resize`, исключая накопление одной и той же дельты. `State::update_resize` проверяет контекст, вычисляет предпросмотр и применяет только изменившиеся целевые прямоугольники соседей через существующий `position`; итоговый жест использует тот же расчёт. Начало жеста проверяется по совпадению текущего снимка с применённым, а не по общему флагу `dirty`. Отдельный ID крестика не входит в `MENU_ACTIONS` и не может стать `Action::Exit`.
+
+Проверка проектирования: один поток, существующие хуки и один таймер сохраняются; во время жеста интервал таймера 33 мс, вне жеста 250 мс. События собственных перемещений лишь помечают состояние, но не запускают рекурсивную раскладку. Проверки HWND/PID, рабочего стола, монитора, рабочей области и состава/порядка группы обязательны; неоднозначный контекст отменяет обучение. Обычное перемещение не меняет веса. Предпросмотр не переносит исходный снимок и не обучается на соседях. Минимальные размеры приложений остаются ограничением. Тесты не управляют живыми окнами пользователя; установка и публикация не входят в эту правку.
+
 - `grid(area, count, gap) -> Vec<Rect>` creates equal initial proportions through `GridLayout::new(count).cells(area, gap)`. The UI continues to use this helper; managed groups retain their own `GridLayout`.
 - `GridLayout::cells(area, gap)` deterministically partitions rows and each row's columns using integer weights, fills incomplete final rows, clamps gaps, and rejects impossible density. Focus, swap, and layout application all use these same cells.
 - `GridLayout::resize(area, index, before, after, gap) -> bool` converts a completed size change into at most one internal column seam and one row seam. It ignores translation-only changes, clamps transfers to the adjacent pair and a protective size floor, and stores pixel-derived weights rather than desktop coordinates. It does not know HWNDs or move windows.
