@@ -15,6 +15,7 @@ pub enum Action {
     TogglePause,
     Close,
     Exit,
+    CheckUpdates,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,7 +26,12 @@ pub enum ActionSource {
 
 pub const ALT: u32 = 1;
 pub const SHIFT: u32 = 4;
-pub const MENU_ACTIONS: [Action; 3] = [Action::Shortcuts, Action::TogglePause, Action::Exit];
+pub const MENU_ACTIONS: [Action; 4] = [
+    Action::Shortcuts,
+    Action::TogglePause,
+    Action::Exit,
+    Action::CheckUpdates,
+];
 pub const BINDINGS: &[(u32, u32, Action)] = &[
     (ALT, b'H' as u32, Action::Help),
     (ALT, 0x25, Action::Focus(Direction::Left)),
@@ -144,6 +150,7 @@ impl Action {
             Self::TogglePause => ("⏯️", "Pause", "Пауза"),
             Self::Close => ("✖️", "Close window", "Закрыть окно"),
             Self::Exit => ("🚪", "Exit", "Выход"),
+            Self::CheckUpdates => ("↓", "Check updates", "Обновления"),
         };
         (emoji, language.text(english, russian))
     }
@@ -291,7 +298,12 @@ mod tests {
     fn menu_reuses_real_actions_and_pause_has_a_resume_label() {
         assert_eq!(
             MENU_ACTIONS,
-            [Action::Shortcuts, Action::TogglePause, Action::Exit]
+            [
+                Action::Shortcuts,
+                Action::TogglePause,
+                Action::Exit,
+                Action::CheckUpdates
+            ]
         );
         for language in [Language::English, Language::Russian] {
             assert_ne!(

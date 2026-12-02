@@ -35,6 +35,16 @@ fn resource(output: &mut Vec<u8>, kind: u16, name: u16, data: &[u8]) {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=ORGANAZIO_SETUP_ENGINE");
+    println!("cargo:rerun-if-env-changed=ORGANAZIO_UPDATE_PUBLIC_KEY_HEX");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
+    let payload = if let Some(path) = env::var_os("ORGANAZIO_SETUP_ENGINE") {
+        println!("cargo:rerun-if-changed={}", PathBuf::from(&path).display());
+        fs::read(path).expect("read NSIS setup engine")
+    } else {
+        Vec::new()
+    };
+    fs::write(out.join("setup-engine.bin"), payload).expect("write setup payload");
     println!("cargo:rerun-if-changed=assets/organazio.ico");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
