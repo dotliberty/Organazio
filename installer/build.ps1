@@ -2,12 +2,17 @@ param(
     [Parameter(Mandatory=$true)][string]$Cargo,
     [Parameter(Mandatory=$true)][string]$MakeNsis,
     [ValidateSet('debug','release')][string]$Profile = 'debug',
-    [string]$PublicKeyFile
+    [string]$PublicKeyFile,
+    [string]$TargetDirectory
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $version = ([regex]::Match((Get-Content (Join-Path $root 'Cargo.toml') -Raw), '(?m)^version = "([^"]+)"')).Groups[1].Value
-$target = Join-Path $root "target\setup-$version-$Profile"
+$target = if ($TargetDirectory) {
+    [IO.Path]::GetFullPath($TargetDirectory)
+} else {
+    Join-Path $root "target\setup-$version-$Profile"
+}
 $folder = if ($Profile -eq 'release') { 'release' } else { 'debug' }
 $flags = @()
 if ($Profile -eq 'release') { $flags += '--release' }
