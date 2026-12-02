@@ -61,15 +61,6 @@ impl Palette {
             .expect("seven distinct keys cannot all match six palette colors")
     }
 
-    pub fn wordmark_outline(self) -> u32 {
-        let brightness = (self.text & 255) + ((self.text >> 8) & 255) + ((self.text >> 16) & 255);
-        if brightness >= 384 {
-            rgb(0, 0, 0)
-        } else {
-            rgb(255, 255, 255)
-        }
-    }
-
     pub fn secondary(self) -> u32 {
         let channel = |shift: u32| {
             (2 * ((self.text >> shift) & 255u32) + ((self.background >> shift) & 255u32)) / 3
@@ -131,20 +122,10 @@ mod tests {
                 palette.header,
                 palette.header_text,
                 palette.outline(),
-                palette.secondary(),
-                palette.wordmark_outline()
+                palette.secondary()
             ]
             .contains(&key));
         }
-        assert_eq!(
-            Palette {
-                text: rgb(255, 255, 255),
-                ..Palette::default()
-            }
-            .wordmark_outline(),
-            rgb(0, 0, 0)
-        );
-        assert_eq!(Palette::default().wordmark_outline(), rgb(255, 255, 255));
     }
 
     #[test]

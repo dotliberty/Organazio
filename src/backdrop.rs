@@ -77,8 +77,8 @@ fn contains(rect: Rect, x: i32, y: i32, margin: i32) -> bool {
 }
 
 /// At most 16 points, outside every own element and its decoration margin.
-pub fn sample_points(rect: Rect, own: &[Rect], bounds: Rect) -> Vec<(i32, i32)> {
-    let gap = 10;
+pub fn sample_points(rect: Rect, own: &[Rect], bounds: Rect, clearance: i32) -> Vec<(i32, i32)> {
+    let gap = clearance + 8;
     let mut candidates = Vec::with_capacity(16);
     for fraction in [1, 2, 3] {
         let x = rect.left + rect.width() * fraction / 4;
@@ -98,7 +98,9 @@ pub fn sample_points(rect: Rect, own: &[Rect], bounds: Rect) -> Vec<(i32, i32)> 
     ]);
     candidates
         .into_iter()
-        .filter(|&(x, y)| contains(bounds, x, y, 0) && !own.iter().any(|&r| contains(r, x, y, 6)))
+        .filter(|&(x, y)| {
+            contains(bounds, x, y, 0) && !own.iter().any(|&r| contains(r, x, y, clearance + 4))
+        })
         .collect()
 }
 
@@ -161,13 +163,13 @@ mod tests {
             right: 0,
             bottom: 1080,
         };
-        let points = sample_points(rect, &[rect, neighbor], bounds);
+        let points = sample_points(rect, &[rect, neighbor], bounds, 16);
         assert!(points.len() >= 6 && points.len() <= 16);
         for (x, y) in points {
             assert!(contains(bounds, x, y, 0));
-            assert!(!contains(rect, x, y, 6));
-            assert!(!contains(neighbor, x, y, 6));
+            assert!(!contains(rect, x, y, 20));
+            assert!(!contains(neighbor, x, y, 20));
         }
-        assert!(sample_points(rect, &[bounds], bounds).is_empty());
+        assert!(sample_points(rect, &[bounds], bounds, 16).is_empty());
     }
 }

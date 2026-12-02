@@ -523,12 +523,11 @@ fn native_panel_palettes() {
             assert!(ink > 500, "startup wordmark must render");
             let stroke = (0..112)
                 .flat_map(|y| (0..420).map(move |x| (x, y)))
-                .filter(|&(x, y)| GetPixel(dc, x, y) == colors.wordmark_outline())
+                .filter(|&(x, y)| {
+                    GetPixel(dc, x, y) == if mode == Theme::Light { 0xffffff } else { 0 }
+                })
                 .count();
-            assert!(
-                stroke > 100,
-                "outline must follow the actual wordmark blocks"
-            );
+            assert_eq!(stroke, 0, "soft shadow must not add hard wordmark strokes");
             assert_eq!(IsWindowVisible(startup.hwnd), 0);
             capture.export(&format!("startup-{mode:?}.bmp"));
         }
@@ -704,7 +703,7 @@ fn native_panel_palettes() {
                         GetPixel(
                             dc,
                             tile.left - root.left + tile.width() / 2,
-                            tile.top - root.top + if mode == Theme::System { 0 } else { 3 }
+                            tile.top - root.top
                         ),
                         border,
                         "{mode:?} tile border"

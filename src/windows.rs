@@ -1151,12 +1151,6 @@ struct PanelTheme {
 }
 
 impl PanelTheme {
-    fn decoration(&self, hwnd: Hwnd) -> backdrop::Style {
-        backdrop::Style {
-            mode: self.backdrop.borrow().mode(hwnd),
-            system: self.system_colors.get(),
-        }
-    }
     fn surface(&self) -> Handle {
         if self.transparent.get() {
             self.cutout.get()
@@ -1262,22 +1256,7 @@ unsafe fn draw_wordmark(item: &DrawItem, theme: &PanelTheme) {
             .max(1);
         let left = item.rect.left + (item.rect.width() - columns * cx) / 2;
         let top = item.rect.top + (item.rect.height() - 7 * cy) / 2;
-        let mode = theme.backdrop.borrow().mode(item.hwnd);
-        let layers = if theme.system_colors.get() {
-            [
-                (stroke, theme.colors.get().wordmark_outline()),
-                (0, theme.colors.get().text),
-                (0, theme.colors.get().text),
-            ]
-        } else {
-            let [(outer, a), (inner, b)] = backdrop::layers(mode);
-            [
-                (outer * stroke, a),
-                (inner * stroke, b),
-                (0, theme.colors.get().text),
-            ]
-        };
-        for (outline, color) in layers {
+        for (outline, color) in [(0, theme.colors.get().text)] {
             SetDCBrushColor(item.dc, color);
             for (index, glyph) in WORDMARK.iter().enumerate() {
                 for (row, bits) in glyph.iter().enumerate() {
@@ -1434,19 +1413,32 @@ unsafe fn button_surface(item: &DrawItem, theme: &PanelTheme) {
     unsafe {
         FillRect(item.dc, &item.rect, theme.surface());
         let active = item.state & (1 | 0x10 | 0x40) != 0;
-        let radius = (10 * GetDpiForWindow(item.hwnd).max(96) as i32 / 96).max(2);
-        let colors = theme.colors.get();
-        backdrop::rounded(
+        SelectObject(
             item.dc,
-            item.rect,
-            radius,
             if active {
-                colors.header
+                theme.header.get()
             } else {
-                colors.background
+                theme.background.get()
             },
-            if active { colors.text } else { theme.outline() },
-            theme.decoration(item.hwnd),
+        );
+        SelectObject(item.dc, GetStockObject(19));
+        SetDCPenColor(
+            item.dc,
+            if active {
+                theme.colors.get().text
+            } else {
+                theme.outline()
+            },
+        );
+        let radius = (10 * GetDpiForWindow(item.hwnd).max(96) as i32 / 96).max(2);
+        RoundRect(
+            item.dc,
+            item.rect.left,
+            item.rect.top,
+            item.rect.right,
+            item.rect.bottom,
+            radius,
+            radius,
         );
     }
 }
@@ -1618,6 +1610,15 @@ unsafe extern "system" fn panel_procedure(
             return 0;
         }
         let theme = panel_theme_pointer(hwnd);
+        if !theme.is_null() && matches!(message, 0x0047 | 0x0018 | 0x0002) {
+            if let Ok(mut backdrop) = (*theme).backdrop.try_borrow_mut() {
+                if message == 0x0002 || (message == 0x0018 && wparam == 0) {
+                    backdrop.hide();
+                } else {
+                    backdrop.sync(hwnd);
+                }
+            }
+        }
         if message == 0x02e0 && lparam != 0 {
             let rect = &*(lparam as *const Rect);
             SetWindowPos(
@@ -1663,18 +1664,6 @@ unsafe extern "system" fn panel_procedure(
                     GetClientRect(hwnd, &mut rect);
                     FillRect(wparam as Handle, &rect, theme.surface());
                     if theme.shortcut_page.get() {
-                        backdrop::frame(
-                            wparam as Handle,
-                            Rect {
-                                left: 3,
-                                top: 3,
-                                right: rect.right - 3,
-                                bottom: rect.bottom - 3,
-                            },
-                            3,
-                            theme.outline(),
-                            theme.decoration(hwnd),
-                        );
                         let dc = wparam as Handle;
                         let saved = SaveDC(dc);
                         if saved != 0 {
@@ -1817,6 +1806,15 @@ unsafe extern "system" fn startup_procedure(
             return -1;
         } // HTTRANSPARENT
         let theme = panel_theme_pointer(hwnd);
+        if !theme.is_null() && matches!(message, 0x0047 | 0x0018 | 0x0002) {
+            if let Ok(mut backdrop) = (*theme).backdrop.try_borrow_mut() {
+                if message == 0x0002 || (message == 0x0018 && wparam == 0) {
+                    backdrop.hide();
+                } else {
+                    backdrop.sync(hwnd);
+                }
+            }
+        }
         if !theme.is_null() {
             if message == 0x002b && lparam != 0 {
                 draw_wordmark(&*(lparam as *const DrawItem), &*theme);
@@ -1987,6 +1985,7 @@ impl StartupWindow {
     }
 
     fn close(&mut self) {
+        *self.theme.backdrop.borrow_mut() = backdrop::NativeBackdrop::default();
         if !self.hwnd.is_null() {
             unsafe {
                 DestroyWindow(self.hwnd);
@@ -2921,6 +2920,8 @@ pub fn run() -> Result<(), String> {
 mod backdrop;
 #[path = "windows/distribution.rs"]
 mod distribution;
+#[path = "windows/shadow.rs"]
+mod shadow;
 use distribution::DistributionBroker;
 pub use distribution::{distribution_message, http_get, installed_options, prepare_install};
 

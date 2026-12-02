@@ -6,6 +6,7 @@ mod backdrop;
 mod distribution;
 mod model;
 mod setup;
+mod shadow;
 mod shortcuts;
 mod theme;
 mod update;

@@ -4,6 +4,17 @@ use super::*;
 extern "system" {
     fn EnableWindow(hwnd: Hwnd, enable: i32) -> i32;
     fn PostQuitMessage(code: i32);
+    fn DrawIconEx(
+        dc: Handle,
+        x: i32,
+        y: i32,
+        icon: Handle,
+        w: i32,
+        h: i32,
+        step: u32,
+        brush: Handle,
+        flags: u32,
+    ) -> i32;
     fn LoadImageW(
         instance: Handle,
         name: *const u16,
@@ -28,9 +39,11 @@ extern "system" {
     fn CreateRoundRectRgn(left: i32, top: i32, right: i32, bottom: i32, w: i32, h: i32) -> Handle;
     fn CreatePolygonRgn(points: *const Point, count: i32, mode: i32) -> Handle;
     fn CombineRgn(destination: Handle, first: Handle, second: Handle, mode: i32) -> i32;
+    fn FillRgn(dc: Handle, region: Handle, brush: Handle) -> i32;
+    fn FrameRgn(dc: Handle, region: Handle, brush: Handle, w: i32, h: i32) -> i32;
 }
 
-unsafe fn speech_surface(dc: Handle, rect: Rect, state: &SetupWindow, style: backdrop::Style) {
+unsafe fn speech_surface(dc: Handle, rect: Rect, state: &SetupWindow) {
     unsafe {
         let s = |n| n * state.scale / 96;
         let body = CreateRoundRectRgn(s(24), 1, rect.right - 1, rect.bottom - 1, s(18), s(18));
@@ -49,17 +62,13 @@ unsafe fn speech_surface(dc: Handle, rect: Rect, state: &SetupWindow, style: bac
             },
         ];
         let tail = CreatePolygonRgn(points.as_ptr(), 3, 1);
-        if !body.is_null() && !tail.is_null() {
+        let stroke = CreateSolidBrush(state.palette.outline());
+        if !body.is_null() && !tail.is_null() && !stroke.is_null() {
             CombineRgn(body, body, tail, 2);
-            backdrop::region(
-                dc,
-                body,
-                state.palette.background,
-                state.palette.outline(),
-                style,
-            );
+            FillRgn(dc, body, state.brush);
+            FrameRgn(dc, body, stroke, s(1).max(1), s(1).max(1));
         }
-        for object in [body, tail] {
+        for object in [body, tail, stroke] {
             if !object.is_null() {
                 DeleteObject(object);
             }
@@ -190,7 +199,6 @@ unsafe fn draw_setup_item(item: &DrawItem, state: &SetupWindow) {
         let saved = SaveDC(item.dc);
         let index = item.control_id as usize - SETUP_FIRST;
         let p = state.palette;
-        let style = state.theme.decoration(item.hwnd);
         let accent = if state.theme.system_colors.get() {
             p.text
         } else {
@@ -209,7 +217,17 @@ unsafe fn draw_setup_item(item: &DrawItem, state: &SetupWindow) {
                 side,
                 0,
             );
-            backdrop::icon(item.dc, icon, item.rect, style);
+            DrawIconEx(
+                item.dc,
+                (item.rect.width() - side) / 2,
+                0,
+                icon,
+                side,
+                side,
+                0,
+                null_mut(),
+                3,
+            );
             if !icon.is_null() {
                 DestroyIcon(icon);
             }
@@ -225,17 +243,14 @@ unsafe fn draw_setup_item(item: &DrawItem, state: &SetupWindow) {
             ] {
                 let s = |n| n * item.rect.width() / 230;
                 SetDCPenColor(item.dc, color);
-                backdrop::frame(
+                RoundRect(
                     item.dc,
-                    Rect {
-                        left: s(x + 4),
-                        top: s(y + 4),
-                        right: s(x + w - 3),
-                        bottom: s(y + h - 3),
-                    },
+                    s(x + 1),
+                    s(y + 1),
+                    s(x + w),
+                    s(y + h),
                     s(10),
-                    color,
-                    style,
+                    s(10),
                 );
                 MoveToEx(item.dc, s(x + 1), s(y + 20), null_mut());
                 LineTo(item.dc, s(x + w), s(y + 20));
@@ -250,15 +265,16 @@ unsafe fn draw_setup_item(item: &DrawItem, state: &SetupWindow) {
                 SetDCPenColor(item.dc, if primary { accent } else { p.outline() });
                 let r = 16 * state.scale / 96;
                 if index == 5 || index == 11 {
-                    speech_surface(item.dc, item.rect, state, style);
+                    speech_surface(item.dc, item.rect, state);
                 } else {
-                    backdrop::rounded(
+                    RoundRect(
                         item.dc,
-                        item.rect,
+                        1,
+                        1,
+                        item.rect.right - 1,
+                        item.rect.bottom - 1,
                         r,
-                        if primary { accent } else { p.background },
-                        if primary { accent } else { p.outline() },
-                        style,
+                        r,
                     );
                 }
             }
@@ -303,19 +319,7 @@ unsafe fn draw_setup_item(item: &DrawItem, state: &SetupWindow) {
                 SelectObject(item.dc, GetStockObject(19));
                 SetDCBrushColor(item.dc, if checked { accent } else { p.background });
                 SetDCPenColor(item.dc, accent);
-                backdrop::rounded(
-                    item.dc,
-                    Rect {
-                        left: 0,
-                        top: 2,
-                        right: side + 2,
-                        bottom: side + 5,
-                    },
-                    6,
-                    if checked { accent } else { p.background },
-                    accent,
-                    style,
-                );
+                RoundRect(item.dc, 1, 3, side, side + 3, 6, 6);
                 if checked {
                     SetDCPenColor(item.dc, p.background);
                     MoveToEx(item.dc, side / 5, side / 2 + 3, null_mut());
@@ -328,28 +332,18 @@ unsafe fn draw_setup_item(item: &DrawItem, state: &SetupWindow) {
                 SelectObject(item.dc, state.fonts[1]);
             }
             let color = if primary { p.background } else { p.text };
-            let font = if [6, 12, 14].contains(&index) {
-                state.fonts[1]
-            } else {
-                state.fonts[0]
-            };
-            if surface {
-                paint_text(item.dc, &title, rect, font, color, flags);
-            } else {
-                backdrop::text(
-                    item.dc,
-                    &title,
-                    rect,
-                    if [6, 12, 14].contains(&index) {
-                        state.fonts[1]
-                    } else {
-                        state.fonts[0]
-                    },
-                    color,
-                    flags,
-                    style,
-                );
-            }
+            paint_text(
+                item.dc,
+                &title,
+                rect,
+                if [6, 12, 14].contains(&index) {
+                    state.fonts[1]
+                } else {
+                    state.fonts[0]
+                },
+                color,
+                flags,
+            );
             if item.state & 0x10 != 0 {
                 // Native focus remains visible even with owner-drawn controls.
                 let mut focus = item.rect;
@@ -381,22 +375,28 @@ unsafe extern "system" fn setup_proc(hwnd: Hwnd, message: u32, w: usize, l: isiz
             return DefWindowProcW(hwnd, message, w, l);
         }
         let state = &mut *pointer;
+        if matches!(message, 0x0047 | 0x0018 | 0x0002) {
+            if let Ok(mut backdrop) = state.theme.backdrop.try_borrow_mut() {
+                if message == 0x0002 || (message == 0x0018 && w == 0) {
+                    backdrop.hide();
+                } else {
+                    backdrop.sync(hwnd);
+                }
+            }
+        }
         match message {
             0x001a | 0x0015 | 0x031a => {
                 let (appearance, palette) = setup_palette();
-                match state.theme.update(appearance, palette) {
-                    Ok(true) => {
-                        state.palette = palette;
-                        state.brush = state.theme.background.get();
-                        SetLayeredWindowAttributes(hwnd, palette.transparency_key(), 255, 1);
-                        InvalidateRect(hwnd, null(), 1);
-                        for &control in &state.controls {
-                            InvalidateRect(control, null(), 1);
-                        }
+                if let Ok(true) = state.theme.update(appearance, palette) {
+                    state.palette = palette;
+                    state.brush = state.theme.background.get();
+                    if appearance == Theme::System {
+                        state.theme.backdrop.borrow_mut().hide();
                     }
-                    Ok(false) => {}
-                    Err(error) => {
-                        distribution_message(&error, false);
+                    SetLayeredWindowAttributes(hwnd, palette.transparency_key(), 255, 1);
+                    InvalidateRect(hwnd, null(), 1);
+                    for &control in &state.controls {
+                        InvalidateRect(control, null(), 1);
                     }
                 }
                 0
@@ -405,25 +405,6 @@ unsafe extern "system" fn setup_proc(hwnd: Hwnd, message: u32, w: usize, l: isiz
                 let mut client = Rect::default();
                 GetClientRect(hwnd, &mut client);
                 FillRect(w as Handle, &client, state.theme.cutout.get());
-                if let Some(&edit) = state.controls.get(7) {
-                    let mut rect = Rect::default();
-                    let mut origin = Point::default();
-                    if GetWindowRect(edit, &mut rect) != 0 && ClientToScreen(hwnd, &mut origin) != 0
-                    {
-                        rect.left -= origin.x + 4;
-                        rect.right -= origin.x - 4;
-                        rect.top -= origin.y + 4;
-                        rect.bottom -= origin.y - 4;
-                        backdrop::rounded(
-                            w as Handle,
-                            rect,
-                            8,
-                            state.palette.background,
-                            state.palette.outline(),
-                            state.theme.decoration(edit),
-                        );
-                    }
-                }
                 1
             }
             0x002b => {
