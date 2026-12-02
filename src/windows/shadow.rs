@@ -1,6 +1,6 @@
 //! Per-pixel alpha surface containing only the blurred shadow, below our UI.
 use super::*;
-use crate::{backdrop::Mode, shadow::Raster};
+use crate::shadow::Raster;
 use std::sync::mpsc::{self, Receiver};
 
 #[repr(C)]
@@ -38,6 +38,7 @@ extern "system" {
 }
 #[link(name = "gdi32")]
 extern "system" {
+    fn GdiFlush() -> i32;
     fn CreateCompatibleDC(dc: Handle) -> Handle;
     fn CreateDIBSection(
         dc: Handle,
@@ -108,7 +109,6 @@ struct Geometry {
     width: usize,
     height: usize,
     pad: usize,
-    rects: Vec<Rect>,
 }
 #[derive(Default)]
 pub(super) struct NativeShadow {
@@ -116,10 +116,12 @@ pub(super) struct NativeShadow {
     geometry: Option<Geometry>,
     raster: Option<Raster>,
     pending: Option<Receiver<(Geometry, Raster)>>,
-    last_capture: Option<Instant>,
+    last_refresh: Option<Instant>,
     hash: Option<u64>,
-    modes: Vec<Mode>,
     uploaded: bool,
+    enabled: bool,
+    capture_dirty: bool,
+    paint_dirty: bool,
 }
 
 unsafe extern "system" fn procedure(hwnd: Hwnd, message: u32, w: usize, l: isize) -> isize {
@@ -130,6 +132,14 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, message: u32, w: usize, l: isize
 }
 
 impl NativeShadow {
+    pub(super) fn invalidate(&mut self) {
+        self.capture_dirty = true;
+    }
+
+    pub(super) fn disable(&mut self) {
+        self.enabled = false;
+        self.hide();
+    }
     pub(super) fn hide(&self) {
         if !self.hwnd.is_null() {
             unsafe {
@@ -142,7 +152,7 @@ impl NativeShadow {
         if self.hwnd.is_null() {
             return;
         }
-        if self.raster.is_none() || !self.uploaded {
+        if !self.enabled || self.raster.is_none() || !self.uploaded {
             self.hide();
             return;
         }
@@ -192,8 +202,20 @@ impl NativeShadow {
         }
     }
 
-    pub(super) fn refresh(&mut self, root: Hwnd, elements: &[(Rect, Mode)]) {
+    pub(super) fn refresh(&mut self, root: Hwnd, enabled: bool) {
         unsafe {
+            self.enabled = enabled;
+            if !enabled || root.is_null() || IsWindowVisible(root) == 0 {
+                self.hide();
+                return;
+            }
+            if self
+                .last_refresh
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(250))
+            {
+                return;
+            }
+            self.last_refresh = Some(Instant::now());
             let mut rect = Rect::default();
             if GetWindowRect(root, &mut rect) == 0 || rect.width() <= 0 || rect.height() <= 0 {
                 self.hide();
@@ -203,21 +225,12 @@ impl NativeShadow {
                 width: rect.width() as usize,
                 height: rect.height() as usize,
                 pad: padding(root),
-                rects: elements
-                    .iter()
-                    .map(|(r, _)| Rect {
-                        left: r.left - rect.left,
-                        top: r.top - rect.top,
-                        right: r.right - rect.left,
-                        bottom: r.bottom - rect.top,
-                    })
-                    .collect(),
             };
             if self.geometry.as_ref() != Some(&geometry) {
                 self.geometry = Some(geometry.clone());
                 self.raster = None;
                 self.hash = None;
-                self.last_capture = None;
+                self.capture_dirty = true;
                 self.uploaded = false;
                 self.hide();
             }
@@ -225,23 +238,22 @@ impl NativeShadow {
             if matches!(result, Some(Err(mpsc::TryRecvError::Disconnected))) {
                 self.pending = None;
                 self.hash = None;
+                self.capture_dirty = true;
             }
             if let Some(Ok(result)) = result {
                 self.pending = None;
                 if result.0 == geometry {
                     self.raster = Some(result.1);
-                    self.modes.clear();
+                    self.paint_dirty = true;
                 }
             }
-            if self.pending.is_none()
-                && self.last_capture.is_none_or(|t| t.elapsed().as_secs() >= 1)
-            {
-                self.last_capture = Some(Instant::now());
+            if self.pending.is_none() && self.capture_dirty {
                 if let Some(surface) = Surface::new(geometry.width, geometry.height) {
                     let mut key = 0;
                     let mut opacity = 0;
                     let mut flags = 0;
                     if PrintWindow(root, surface.dc, 0) != 0 {
+                        GdiFlush();
                         let transparent =
                             GetLayeredWindowAttributes(root, &mut key, &mut opacity, &mut flags)
                                 != 0
@@ -259,6 +271,7 @@ impl NativeShadow {
                         let hash = mask.iter().fold(0xcbf29ce484222325u64, |h, &p| {
                             (h ^ u64::from(p)).wrapping_mul(0x100000001b3)
                         });
+                        self.capture_dirty = false;
                         if self.hash != Some(hash) {
                             let (tx, rx) = mpsc::channel();
                             let work = geometry.clone();
@@ -271,7 +284,6 @@ impl NativeShadow {
                                         work.height,
                                         work.pad,
                                         work.pad / 16,
-                                        work.rects.clone(),
                                     );
                                     let _ = tx.send((work, raster));
                                 })
@@ -279,14 +291,15 @@ impl NativeShadow {
                             {
                                 self.pending = Some(rx);
                                 self.hash = Some(hash);
+                            } else {
+                                self.capture_dirty = true;
                             }
                         }
                     }
                 }
             }
-            let modes: Vec<_> = elements.iter().map(|(_, m)| *m).collect();
             if let Some(raster) = &self.raster {
-                if self.modes != modes {
+                if self.paint_dirty || !self.uploaded {
                     if self.hwnd.is_null() {
                         let name = wide("Organazio.SoftShadow");
                         if let Ok(instance) = register_ui_class(&name, procedure) {
@@ -308,7 +321,7 @@ impl NativeShadow {
                     }
                     if !self.hwnd.is_null() {
                         if let Some(surface) = Surface::new(raster.width, raster.height) {
-                            let pixels = raster.compose(&modes);
+                            let pixels = raster.compose();
                             std::ptr::copy_nonoverlapping(
                                 pixels.as_ptr(),
                                 surface.pixels,
@@ -340,7 +353,7 @@ impl NativeShadow {
                                 2,
                             ) != 0
                             {
-                                self.modes = modes;
+                                self.paint_dirty = false;
                                 self.uploaded = true;
                             }
                         }
@@ -365,6 +378,17 @@ impl Drop for NativeShadow {
 mod tests {
     use super::*;
     #[test]
+    fn shadow_cache_is_event_driven_and_disabled_ui_is_not_captured() {
+        let mut shadow = NativeShadow::default();
+        assert!(!shadow.capture_dirty);
+        shadow.invalidate();
+        assert!(shadow.capture_dirty);
+        shadow.refresh(null_mut(), false);
+        assert!(shadow.last_refresh.is_none());
+        assert!(shadow.pending.is_none());
+        assert!(!shadow.enabled);
+    }
+    #[test]
     #[ignore = "native hidden alpha upload, no desktop capture or activation"]
     fn native_soft_shadow_alpha_upload() {
         unsafe {
@@ -388,9 +412,9 @@ mod tests {
             );
             window.hwnd = hwnd;
             assert!(!window.hwnd.is_null());
-            let raster = Raster::build(vec![255; 16 * 16], 16, 16, 16, 1, vec![]);
+            let raster = Raster::build(vec![255; 16 * 16], 16, 16, 16, 1);
             let surface = Surface::new(raster.width, raster.height).unwrap();
-            let pixels = raster.compose(&[Mode::Halo]);
+            let pixels = raster.compose();
             std::ptr::copy_nonoverlapping(pixels.as_ptr(), surface.pixels, pixels.len());
             let size = Size {
                 x: raster.width as i32,

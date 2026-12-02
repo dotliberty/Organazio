@@ -4,31 +4,42 @@ use super::*;
 extern "system" {
     fn EnableWindow(hwnd: Hwnd, enable: i32) -> i32;
     fn PostQuitMessage(code: i32);
-    fn DrawIconEx(
-        dc: Handle,
-        x: i32,
-        y: i32,
-        icon: Handle,
-        w: i32,
-        h: i32,
-        step: u32,
-        brush: Handle,
-        flags: u32,
-    ) -> i32;
-    fn LoadImageW(
-        instance: Handle,
-        name: *const u16,
-        kind: u32,
-        width: i32,
-        height: i32,
-        flags: u32,
-    ) -> Handle;
-    fn DestroyIcon(icon: Handle) -> i32;
+    fn GetDC(hwnd: Hwnd) -> Handle;
+    fn ReleaseDC(hwnd: Hwnd, dc: Handle) -> i32;
 }
 #[link(name = "shell32")]
 extern "system" {
     fn SHBrowseForFolderW(info: *mut BrowseInfo) -> Handle;
     fn SHGetPathFromIDListW(item: Handle, path: *mut u16) -> i32;
+}
+
+#[repr(C)]
+struct TextExtent {
+    width: i32,
+    height: i32,
+}
+
+fn font_height(hwnd: Hwnd, font: Handle, scale: i32) -> i32 {
+    // This DC belongs only to our setup window, never to the desktop.
+    unsafe {
+        let dc = GetDC(hwnd);
+        if dc.is_null() {
+            return 22 * scale / 96;
+        }
+        let old = SelectObject(dc, font);
+        let mut size = TextExtent {
+            width: 0,
+            height: 0,
+        };
+        let ok = GetTextExtentPoint32W(dc, wide("Mg").as_ptr(), 2, &mut size);
+        SelectObject(dc, old);
+        ReleaseDC(hwnd, dc);
+        if ok != 0 {
+            size.height
+        } else {
+            22 * scale / 96
+        }
+    }
 }
 #[link(name = "ole32")]
 extern "system" {
@@ -36,6 +47,12 @@ extern "system" {
 }
 #[link(name = "gdi32")]
 extern "system" {
+    fn GetTextExtentPoint32W(
+        dc: Handle,
+        text: *const u16,
+        count: i32,
+        size: *mut TextExtent,
+    ) -> i32;
     fn CreateRoundRectRgn(left: i32, top: i32, right: i32, bottom: i32, w: i32, h: i32) -> Handle;
     fn CreatePolygonRgn(points: *const Point, count: i32, mode: i32) -> Handle;
     fn CombineRgn(destination: Handle, first: Handle, second: Handle, mode: i32) -> i32;
@@ -116,8 +133,22 @@ fn browse_folder(owner: Hwnd) -> Option<String> {
     }
 }
 
-const SETUP_BASE: (i32, i32) = (1000, 600);
+const SETUP_BASE: (i32, i32) = (1000, 632);
 const SETUP_FIRST: usize = 500;
+const MASCOT: usize = 0;
+const WORDMARK: usize = 1;
+const VERSION: usize = 2;
+const HEADING: usize = 3;
+const PATH_LABEL: usize = 4;
+const PATH_EDIT: usize = 5;
+const BROWSE: usize = 6;
+const STARTUP: usize = 7;
+const LAUNCH: usize = 8;
+const UPDATE_HINT: usize = 9;
+const STATUS: usize = 10;
+const CANCEL: usize = 11;
+const INSTALL: usize = 12;
+const CONTROL_COUNT: usize = 13;
 
 fn setup_palette() -> (Theme, Palette) {
     let (appearance, mut palette) = system_appearance();
@@ -140,24 +171,25 @@ struct SetupWindow {
     result: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     scale: i32,
     checked: [bool; 2],
+    mascot: image::PngImage,
 }
 
 /// IDs are stable and drawing/input share the same logical rectangles.
-fn setup_layout() -> [(i32, i32, i32, i32); 13] {
+fn setup_layout() -> [(i32, i32, i32, i32); CONTROL_COUNT] {
     [
-        (20, 40, 300, 180),  // Mascot.
-        (10, 230, 320, 70),  // Wordmark.
-        (10, 306, 320, 40),  // Tagline.
-        (55, 364, 230, 120), // Window grid.
-        (10, 506, 320, 40),  // Version.
-        (370, 34, 610, 100), // Header bubble.
-        (390, 160, 560, 32), // Path label.
-        (390, 204, 440, 42), // Path edit.
-        (846, 204, 130, 42), // Browse.
-        (390, 272, 570, 40), // Startup checkbox.
-        (390, 322, 570, 40), // Launch checkbox.
-        (370, 386, 610, 80), // Update bubble.
-        (390, 478, 570, 40), // Status.
+        (30, 160, 280, 220), // Mascot.
+        (10, 404, 320, 64),  // Wordmark.
+        (390, 584, 586, 24), // Version footer.
+        (366, 24, 610, 104), // Header bubble: 20px vertical padding.
+        (390, 152, 586, 28), // Path label.
+        (390, 192, 440, 44), // Path slot, with inset native EDIT.
+        (846, 192, 130, 44), // Browse.
+        (390, 260, 586, 32), // Startup checkbox.
+        (390, 308, 586, 32), // Launch checkbox.
+        (366, 364, 610, 80), // Update bubble: 16px vertical padding.
+        (390, 468, 586, 28), // Status.
+        (390, 520, 281, 48), // Cancel.
+        (695, 520, 281, 48), // Install.
     ]
 }
 
@@ -174,23 +206,50 @@ fn setup_rect(state: &SetupWindow, index: usize) -> Rect {
 
 fn setup_label(index: usize, state: &SetupWindow) -> String {
     match index {
-        0 => "Дракон Organazio".into(),
-        1 => "organazio".into(),
-        2 => "Порядок в каждом окне".into(),
-        3 => "Плиточная раскладка окон".into(),
-        4 => format!("{} · Windows x64", env!("CARGO_PKG_VERSION")),
-        5 => "Установка Organazio\nВыбери папку и параметры запуска".into(),
-        6 => "Папка установки".into(),
-        8 => "Обзор…".into(),
-        9 => "Запускать при входе в Windows".into(),
-        10 => "Запустить после установки".into(),
-        11 => "Обновления проверяются вручную\nиз меню программы".into(),
-        12 if state.installing => "Установка… Не закрывай установщик".into(),
-        12 if state.preview => "Предпросмотр — установка отключена".into(),
-        12 => "Всё готово к установке".into(),
-        13 => "Отмена".into(),
-        14 => "Установить".into(),
+        MASCOT => "Дракон Organazio".into(),
+        WORDMARK => "organazio".into(),
+        VERSION => format!("{} · Windows x64", env!("CARGO_PKG_VERSION")),
+        HEADING => "Установка Organazio\nВыбери папку и параметры запуска".into(),
+        PATH_LABEL => "Папка установки".into(),
+        BROWSE => "Обзор…".into(),
+        STARTUP => "Запускать при входе в Windows".into(),
+        LAUNCH => "Запустить после установки".into(),
+        UPDATE_HINT => "Обновления проверяются вручную\nиз меню программы".into(),
+        STATUS if state.installing => "Установка… Не закрывай установщик".into(),
+        STATUS if state.preview => "Предпросмотр — установка отключена".into(),
+        STATUS => "Всё готово к установке".into(),
+        CANCEL => "Отмена".into(),
+        INSTALL => "Установить".into(),
         _ => String::new(),
+    }
+}
+
+fn bubble_lines(rect: Rect, heading: bool, scale: i32) -> [Rect; 2] {
+    let s = |n| n * scale / 96;
+    let (padding, line, gap) = if heading { (20, 28, 8) } else { (16, 24, 0) };
+    let first = Rect {
+        left: rect.left + s(44),
+        right: rect.right - s(20),
+        top: rect.top + s(padding),
+        bottom: rect.top + s(padding + line),
+    };
+    let second = Rect {
+        top: first.bottom + s(gap),
+        bottom: first.bottom + s(gap + line),
+        ..first
+    };
+    [first, second]
+}
+
+fn path_content_rect(slot: Rect, text_height: i32, scale: i32) -> Rect {
+    let s = |n| n * scale / 96;
+    let height = (text_height + 2).clamp(1, (slot.height() - s(16)).max(1));
+    let top = slot.top + (slot.height() - height) / 2;
+    Rect {
+        left: slot.left + s(12),
+        right: slot.right - s(12),
+        top,
+        bottom: top + height,
     }
 }
 
@@ -207,64 +266,20 @@ unsafe fn draw_setup_item(item: &DrawItem, state: &SetupWindow) {
         FillRect(item.dc, &item.rect, state.theme.cutout.get());
         SelectObject(item.dc, state.fonts[0]);
         SetBkMode(item.dc, 1);
-        if index == 0 {
-            let side = item.rect.height().min(item.rect.width());
-            let icon = LoadImageW(
-                GetModuleHandleW(null()),
-                std::ptr::without_provenance::<u16>(1),
-                1,
-                side,
-                side,
-                0,
-            );
-            DrawIconEx(
-                item.dc,
-                (item.rect.width() - side) / 2,
-                0,
-                icon,
-                side,
-                side,
-                0,
-                null_mut(),
-                3,
-            );
-            if !icon.is_null() {
-                DestroyIcon(icon);
-            }
-        } else if index == 1 {
+        if index == MASCOT {
+            state.mascot.draw(item.dc, item.rect);
+        } else if index == WORDMARK {
             draw_wordmark(item, &state.theme);
-        } else if index == 3 {
-            SelectObject(item.dc, GetStockObject(19));
-            SelectObject(item.dc, GetStockObject(5));
-            for (x, y, w, h, color) in [
-                (0, 0, 110, 116, accent),
-                (122, 0, 106, 52, p.text),
-                (122, 64, 106, 52, p.text),
-            ] {
-                let s = |n| n * item.rect.width() / 230;
-                SetDCPenColor(item.dc, color);
-                RoundRect(
-                    item.dc,
-                    s(x + 1),
-                    s(y + 1),
-                    s(x + w),
-                    s(y + h),
-                    s(10),
-                    s(10),
-                );
-                MoveToEx(item.dc, s(x + 1), s(y + 20), null_mut());
-                LineTo(item.dc, s(x + w), s(y + 20));
-            }
         } else {
-            let primary = index == 14;
-            let surface = matches!(index, 5 | 8 | 11 | 13 | 14);
+            let primary = index == INSTALL;
+            let surface = matches!(index, HEADING | BROWSE | UPDATE_HINT | CANCEL | INSTALL);
             if surface {
                 SelectObject(item.dc, GetStockObject(18));
                 SelectObject(item.dc, GetStockObject(19));
                 SetDCBrushColor(item.dc, if primary { accent } else { p.background });
                 SetDCPenColor(item.dc, if primary { accent } else { p.outline() });
                 let r = 16 * state.scale / 96;
-                if index == 5 || index == 11 {
+                if index == HEADING || index == UPDATE_HINT {
                     speech_surface(item.dc, item.rect, state);
                 } else {
                     RoundRect(
@@ -281,63 +296,66 @@ unsafe fn draw_setup_item(item: &DrawItem, state: &SetupWindow) {
             let title = setup_label(index, state);
             let mut rect = item.rect;
             let mut flags = 0x0004 | 0x0020 | 0x0800;
-            if [2, 4, 8, 13, 14].contains(&index) {
+            if [BROWSE, CANCEL, INSTALL].contains(&index) {
                 flags |= 1;
             }
-            if index == 5 || index == 11 {
-                rect.left += 44 * state.scale / 96;
-                rect.top += 12 * state.scale / 96;
-                rect.right -= 12 * state.scale / 96;
+            if index == HEADING || index == UPDATE_HINT {
+                let [first, second] = bubble_lines(rect, index == HEADING, state.scale);
                 let mut lines = title.lines();
-                let mut first = rect;
-                first.bottom = first.top + 32 * state.scale / 96;
                 paint_text(
                     item.dc,
                     lines.next().unwrap_or(""),
                     first,
-                    state.fonts[usize::from(index == 5)],
+                    state.fonts[usize::from(index == HEADING)],
                     p.text,
-                    0,
+                    4,
                 );
-                let mut second = rect;
-                second.top += 38 * state.scale / 96;
                 paint_text(
                     item.dc,
                     lines.next().unwrap_or(""),
                     second,
                     state.fonts[0],
                     p.text,
-                    0,
+                    4,
                 );
                 RestoreDC(item.dc, saved);
                 return;
             }
-            if index == 9 || index == 10 {
-                let checked = state.checked[index - 9];
-                let side = 26 * state.scale / 96;
+            if index == STARTUP || index == LAUNCH {
+                let checked = state.checked[index - STARTUP];
+                let side = 28 * state.scale / 96;
+                let top = (item.rect.height() - side) / 2;
                 SelectObject(item.dc, GetStockObject(18));
                 SelectObject(item.dc, GetStockObject(19));
                 SetDCBrushColor(item.dc, if checked { accent } else { p.background });
                 SetDCPenColor(item.dc, accent);
-                RoundRect(item.dc, 1, 3, side, side + 3, 6, 6);
+                RoundRect(item.dc, 0, top, side, top + side, 6, 6);
                 if checked {
                     SetDCPenColor(item.dc, p.background);
-                    MoveToEx(item.dc, side / 5, side / 2 + 3, null_mut());
-                    LineTo(item.dc, side * 2 / 5, side * 3 / 4 + 3);
-                    LineTo(item.dc, side * 4 / 5, side / 4 + 3);
+                    MoveToEx(item.dc, side / 5, top + side / 2, null_mut());
+                    LineTo(item.dc, side * 2 / 5, top + side * 3 / 4);
+                    LineTo(item.dc, side * 4 / 5, top + side / 4);
                 }
-                rect.left += 42 * state.scale / 96;
+                rect.left += 40 * state.scale / 96;
             }
-            if [6, 12, 14].contains(&index) {
-                SelectObject(item.dc, state.fonts[1]);
+            if index == VERSION {
+                flags |= 2;
             }
-            let color = if primary { p.background } else { p.text };
+            let color = if primary {
+                p.background
+            } else if index == VERSION {
+                p.secondary()
+            } else {
+                p.text
+            };
             paint_text(
                 item.dc,
                 &title,
                 rect,
-                if [6, 12, 14].contains(&index) {
+                if [PATH_LABEL, STATUS, INSTALL].contains(&index) {
                     state.fonts[1]
+                } else if index == VERSION {
+                    state.fonts[2]
                 } else {
                     state.fonts[0]
                 },
@@ -376,11 +394,11 @@ unsafe extern "system" fn setup_proc(hwnd: Hwnd, message: u32, w: usize, l: isiz
         }
         let state = &mut *pointer;
         if matches!(message, 0x0047 | 0x0018 | 0x0002) {
-            if let Ok(mut backdrop) = state.theme.backdrop.try_borrow_mut() {
+            if let Ok(shadow) = state.theme.shadow.try_borrow_mut() {
                 if message == 0x0002 || (message == 0x0018 && w == 0) {
-                    backdrop.hide();
+                    shadow.hide();
                 } else {
-                    backdrop.sync(hwnd);
+                    shadow.follow(hwnd);
                 }
             }
         }
@@ -391,7 +409,7 @@ unsafe extern "system" fn setup_proc(hwnd: Hwnd, message: u32, w: usize, l: isiz
                     state.palette = palette;
                     state.brush = state.theme.background.get();
                     if appearance == Theme::System {
-                        state.theme.backdrop.borrow_mut().hide();
+                        state.theme.shadow.borrow_mut().disable();
                     }
                     SetLayeredWindowAttributes(hwnd, palette.transparency_key(), 255, 1);
                     InvalidateRect(hwnd, null(), 1);
@@ -405,6 +423,23 @@ unsafe extern "system" fn setup_proc(hwnd: Hwnd, message: u32, w: usize, l: isiz
                 let mut client = Rect::default();
                 GetClientRect(hwnd, &mut client);
                 FillRect(w as Handle, &client, state.theme.cutout.get());
+                let slot = setup_rect(state, PATH_EDIT);
+                let saved = SaveDC(w as Handle);
+                SelectObject(w as Handle, GetStockObject(18));
+                SelectObject(w as Handle, GetStockObject(19));
+                SetDCBrushColor(w as Handle, state.palette.background);
+                SetDCPenColor(w as Handle, state.theme.outline());
+                let radius = 10 * state.scale / 96;
+                RoundRect(
+                    w as Handle,
+                    slot.left,
+                    slot.top,
+                    slot.right,
+                    slot.bottom,
+                    radius,
+                    radius,
+                );
+                RestoreDC(w as Handle, saved);
                 1
             }
             0x002b => {
@@ -426,6 +461,14 @@ unsafe extern "system" fn setup_proc(hwnd: Hwnd, message: u32, w: usize, l: isiz
                 ClientToScreen(hwnd, &mut origin);
                 point.x -= origin.x;
                 point.y -= origin.y;
+                let field = setup_rect(state, PATH_EDIT);
+                if point.x >= field.left
+                    && point.x < field.right
+                    && point.y >= field.top
+                    && point.y < field.bottom
+                {
+                    return 1; // Field padding remains clickable, not a drag region.
+                }
                 let inside = (0..state.controls.len()).any(|i| {
                     let mut r = Rect::default();
                     GetWindowRect(state.controls[i], &mut r);
@@ -440,23 +483,32 @@ unsafe extern "system" fn setup_proc(hwnd: Hwnd, message: u32, w: usize, l: isiz
                     -1
                 } // Caption drag on artwork; gaps pass through.
             }
+            0x0201 => {
+                let x = l as i16 as i32;
+                let y = (l >> 16) as i16 as i32;
+                let field = setup_rect(state, PATH_EDIT);
+                if x >= field.left && x < field.right && y >= field.top && y < field.bottom {
+                    SetFocus(state.controls[PATH_EDIT]);
+                }
+                0
+            }
             0x0111 => {
                 let id = w & 0xffff;
                 if state.installing {
                     return 0;
                 }
-                if id == SETUP_FIRST + 8 {
+                if id == SETUP_FIRST + BROWSE {
                     if let Some(path) = browse_folder(hwnd) {
-                        SetWindowTextW(state.controls[7], wide(&path).as_ptr());
+                        SetWindowTextW(state.controls[PATH_EDIT], wide(&path).as_ptr());
                     }
-                } else if id == SETUP_FIRST + 9 || id == SETUP_FIRST + 10 {
+                } else if id == SETUP_FIRST + STARTUP || id == SETUP_FIRST + LAUNCH {
                     let control = state.controls[id - SETUP_FIRST];
-                    let index = id - SETUP_FIRST - 9;
+                    let index = id - SETUP_FIRST - STARTUP;
                     state.checked[index] = !state.checked[index];
                     InvalidateRect(control, null(), 1);
-                } else if id == SETUP_FIRST + 13 {
+                } else if id == SETUP_FIRST + CANCEL {
                     DestroyWindow(hwnd);
-                } else if id == SETUP_FIRST + 14 {
+                } else if id == SETUP_FIRST + INSTALL {
                     if state.preview {
                         distribution_message(
                             "Это предпросмотр. Файлы, реестр и автозагрузка не изменяются.",
@@ -465,8 +517,11 @@ unsafe extern "system" fn setup_proc(hwnd: Hwnd, message: u32, w: usize, l: isiz
                         return 0;
                     }
                     let mut path = [0u16; 1024];
-                    let len =
-                        GetWindowTextW(state.controls[7], path.as_mut_ptr(), path.len() as i32);
+                    let len = GetWindowTextW(
+                        state.controls[PATH_EDIT],
+                        path.as_mut_ptr(),
+                        path.len() as i32,
+                    );
                     let options = crate::setup::Options {
                         directory: String::from_utf16_lossy(&path[..len as usize]).into(),
                         startup: state.checked[0],
@@ -484,11 +539,12 @@ unsafe extern "system" fn setup_proc(hwnd: Hwnd, message: u32, w: usize, l: isiz
                         }) {
                         Ok(_) => {
                             state.installing = true;
+                            state.theme.shadow.borrow_mut().invalidate();
                             state.result = Some(rx);
                             for &control in &state.controls {
                                 EnableWindow(control, 0);
                             }
-                            InvalidateRect(state.controls[12], null(), 1);
+                            InvalidateRect(state.controls[STATUS], null(), 1);
                         }
                         Err(e) => {
                             distribution_message(&e.to_string(), false);
@@ -498,11 +554,11 @@ unsafe extern "system" fn setup_proc(hwnd: Hwnd, message: u32, w: usize, l: isiz
                 0
             }
             WM_TIMER => {
-                state.theme.backdrop.borrow_mut().sample(
-                    hwnd,
-                    &state.controls,
-                    !state.theme.system_colors.get(),
-                );
+                state
+                    .theme
+                    .shadow
+                    .borrow_mut()
+                    .refresh(hwnd, !state.theme.system_colors.get());
                 let result = state.result.as_ref().and_then(|r| match r.try_recv() {
                     Ok(result) => Some(result),
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -512,6 +568,7 @@ unsafe extern "system" fn setup_proc(hwnd: Hwnd, message: u32, w: usize, l: isiz
                 });
                 if let Some(result) = result {
                     state.installing = false;
+                    state.theme.shadow.borrow_mut().invalidate();
                     state.result = None;
                     match result {
                         Ok(()) => {
@@ -522,7 +579,7 @@ unsafe extern "system" fn setup_proc(hwnd: Hwnd, message: u32, w: usize, l: isiz
                                 EnableWindow(control, 1);
                             }
                             distribution_message(&error, false);
-                            InvalidateRect(state.controls[12], null(), 1);
+                            InvalidateRect(state.controls[STATUS], null(), 1);
                         }
                     }
                 }
@@ -576,6 +633,7 @@ pub fn setup_ui(preview: bool) -> Result<(), String> {
         }
     }
     let _com = Com;
+    let mascot = image::PngImage::mascot()?;
     let options = installed_options()?.unwrap_or(crate::setup::Options {
         directory: crate::setup::default_directory()?,
         startup: true,
@@ -637,6 +695,7 @@ pub fn setup_ui(preview: bool) -> Result<(), String> {
         result: None,
         scale,
         checked: [options.startup, options.launch],
+        mascot,
     });
     struct Cleanup(*mut SetupWindow);
     impl Drop for Cleanup {
@@ -661,20 +720,16 @@ pub fn setup_ui(preview: bool) -> Result<(), String> {
         if SetLayeredWindowAttributes(hwnd, palette.transparency_key(), 255, 1) == 0 {
             return Err(last_error("setup transparency"));
         }
-        for i in 0..15 {
-            let rect = if i < 13 {
-                setup_rect(&state, i)
+        let text_height = font_height(hwnd, state.fonts[2], scale);
+        for i in 0..CONTROL_COUNT {
+            let edit = i == PATH_EDIT;
+            let slot = setup_rect(&state, i);
+            let rect = if edit {
+                path_content_rect(slot, text_height, scale)
             } else {
-                let (x, w) = if i == 13 { (390, 160) } else { (580, 290) };
-                Rect {
-                    left: x * scale / 96,
-                    top: 534 * scale / 96,
-                    right: (x + w) * scale / 96,
-                    bottom: 586 * scale / 96,
-                }
+                slot
             };
-            let edit = i == 7;
-            let button = [8, 9, 10, 13, 14].contains(&i);
+            let button = [BROWSE, STARTUP, LAUNCH, CANCEL, INSTALL].contains(&i);
             let class = if edit {
                 "EDIT"
             } else if button {
@@ -685,7 +740,7 @@ pub fn setup_ui(preview: bool) -> Result<(), String> {
             let style = 0x40000000
                 | 0x10000000
                 | if edit {
-                    0x00800000 | 0x10000 | 0x80
+                    0x10000 | 0x80
                 } else if button {
                     0xb | 0x10000
                 } else {
@@ -721,11 +776,10 @@ pub fn setup_ui(preview: bool) -> Result<(), String> {
             );
             if edit {
                 SendMessageW(control, 0xc5, 180, 0);
+                SendMessageW(control, 0xd3, 3, 0); // EM_SETMARGINS: padding belongs to the slot.
             } // EM_LIMITTEXT.
             state.controls.push(control);
         }
-        SendMessageW(state.controls[9], 0xf1, usize::from(options.startup), 0);
-        SendMessageW(state.controls[10], 0xf1, usize::from(options.launch), 0);
         let size = (SETUP_BASE.0 * scale / 96, SETUP_BASE.1 * scale / 96);
         let rect = centered_rect(monitor.work, size).ok_or("No room for setup")?;
         if SetWindowPos(
@@ -796,6 +850,57 @@ mod tests {
     }
 
     #[test]
+    fn setup_spacing_uses_one_grid_and_balanced_actions() {
+        let l = setup_layout();
+        assert_eq!(l[PATH_EDIT].1, l[BROWSE].1);
+        assert_eq!(l[PATH_EDIT].3, l[BROWSE].3);
+        assert_eq!(l[BROWSE].0 - l[PATH_EDIT].0 - l[PATH_EDIT].2, 16);
+        assert_eq!(l[LAUNCH].1 - l[STARTUP].1 - l[STARTUP].3, 16);
+        assert_eq!(l[UPDATE_HINT].1 - l[LAUNCH].1 - l[LAUNCH].3, 24);
+        assert_eq!(l[STATUS].1 - l[UPDATE_HINT].1 - l[UPDATE_HINT].3, 24);
+        assert_eq!(l[CANCEL].1 - l[STATUS].1 - l[STATUS].3, 24);
+        assert_eq!(l[CANCEL].2, l[INSTALL].2);
+        assert_eq!(l[INSTALL].0 - l[CANCEL].0 - l[CANCEL].2, 24);
+        assert_eq!(l[VERSION].1 - l[INSTALL].1 - l[INSTALL].3, 16);
+        assert_eq!(l[WORDMARK].1 - l[MASCOT].1 - l[MASCOT].3, 24);
+        assert!(
+            l[VERSION].0 >= 390,
+            "metadata belongs to the form footer, not the logo"
+        );
+    }
+
+    #[test]
+    fn text_padding_scales_and_path_is_vertically_centered() {
+        for scale in [96, 120, 144, 192] {
+            let s = |n| n * scale / 96;
+            let slot = Rect {
+                left: 0,
+                top: 0,
+                right: s(440),
+                bottom: s(44),
+            };
+            let edit = path_content_rect(slot, s(19), scale);
+            assert_eq!(edit.left, s(12));
+            assert_eq!(slot.right - edit.right, s(12));
+            assert!((edit.top - (slot.bottom - edit.bottom)).abs() <= 1);
+            assert!(edit.top >= s(8) && slot.bottom - edit.bottom >= s(8));
+            for heading in [false, true] {
+                let area = Rect {
+                    left: 0,
+                    top: 0,
+                    right: s(610),
+                    bottom: s(if heading { 104 } else { 80 }),
+                };
+                let [first, second] = bubble_lines(area, heading, scale);
+                assert_eq!(first.left - s(24), s(20));
+                assert_eq!(area.right - first.right, s(20));
+                assert_eq!(first.top, area.bottom - second.bottom);
+                assert!(first.bottom <= second.top);
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "native offscreen setup painting, no installation or system changes"]
     fn native_setup_surfaces() {
         // SAFETY: all drawing uses our own memory bitmap; no desktop pixels,
@@ -830,6 +935,7 @@ mod tests {
                     result: None,
                     scale: 96,
                     checked: [true, true],
+                    mascot: image::PngImage::mascot().unwrap(),
                 };
                 let dc = CreateCompatibleDC(null_mut());
                 let mut info = [0u32; 11];
@@ -843,7 +949,7 @@ mod tests {
                 let previous = SelectObject(dc, bitmap);
                 let mut item = DrawItem {
                     control_type: 5,
-                    control_id: (SETUP_FIRST + 5) as u32,
+                    control_id: (SETUP_FIRST + HEADING) as u32,
                     item_id: 0,
                     action: 1,
                     state: 0,
@@ -853,7 +959,7 @@ mod tests {
                         left: 0,
                         top: 0,
                         right: 610,
-                        bottom: 100,
+                        bottom: 104,
                     },
                     data: 0,
                 };
@@ -861,13 +967,15 @@ mod tests {
                 assert_eq!(GetPixel(dc, 0, 0), palette.transparency_key());
                 assert_eq!(GetPixel(dc, 600, 90), palette.background);
                 assert_eq!(GetPixel(dc, 15, 70), palette.background);
-                item.control_id = (SETUP_FIRST + 9) as u32;
+                item.control_id = (SETUP_FIRST + STARTUP) as u32;
+                item.rect.right = 586;
+                item.rect.bottom = 32;
                 draw_setup_item(&item, &state);
                 let checked = GetPixel(dc, 10, 10);
                 state.checked[0] = false;
                 draw_setup_item(&item, &state);
                 assert_ne!(checked, GetPixel(dc, 10, 10));
-                for index in [8, 9, 10, 13, 14] {
+                for index in [BROWSE, STARTUP, LAUNCH, CANCEL, INSTALL] {
                     assert!(!setup_label(index, &state).is_empty());
                 }
                 SelectObject(dc, previous);

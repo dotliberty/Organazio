@@ -1,6 +1,5 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
-mod backdrop;
 mod distribution;
 mod model;
 mod setup;

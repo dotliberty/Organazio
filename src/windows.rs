@@ -1136,7 +1136,7 @@ fn system_appearance() -> (Theme, Palette) {
 
 #[derive(Default)]
 struct PanelTheme {
-    backdrop: RefCell<backdrop::NativeBackdrop>,
+    shadow: RefCell<shadow::NativeShadow>,
     colors: Cell<Palette>,
     background: Cell<Handle>,
     header: Cell<Handle>,
@@ -1197,6 +1197,10 @@ impl PanelTheme {
             self.colors.set(colors);
             self.dark.set(dark);
             self.system_colors.set(theme == Theme::System);
+            self.shadow.borrow_mut().invalidate();
+            if theme == Theme::System {
+                self.shadow.borrow_mut().disable();
+            }
             for old in [
                 self.background.replace(background),
                 self.header.replace(header),
@@ -1611,11 +1615,11 @@ unsafe extern "system" fn panel_procedure(
         }
         let theme = panel_theme_pointer(hwnd);
         if !theme.is_null() && matches!(message, 0x0047 | 0x0018 | 0x0002) {
-            if let Ok(mut backdrop) = (*theme).backdrop.try_borrow_mut() {
+            if let Ok(shadow) = (*theme).shadow.try_borrow_mut() {
                 if message == 0x0002 || (message == 0x0018 && wparam == 0) {
-                    backdrop.hide();
+                    shadow.hide();
                 } else {
-                    backdrop.sync(hwnd);
+                    shadow.follow(hwnd);
                 }
             }
         }
@@ -1807,11 +1811,11 @@ unsafe extern "system" fn startup_procedure(
         } // HTTRANSPARENT
         let theme = panel_theme_pointer(hwnd);
         if !theme.is_null() && matches!(message, 0x0047 | 0x0018 | 0x0002) {
-            if let Ok(mut backdrop) = (*theme).backdrop.try_borrow_mut() {
+            if let Ok(shadow) = (*theme).shadow.try_borrow_mut() {
                 if message == 0x0002 || (message == 0x0018 && wparam == 0) {
-                    backdrop.hide();
+                    shadow.hide();
                 } else {
-                    backdrop.sync(hwnd);
+                    shadow.follow(hwnd);
                 }
             }
         }
@@ -1985,7 +1989,7 @@ impl StartupWindow {
     }
 
     fn close(&mut self) {
-        *self.theme.backdrop.borrow_mut() = backdrop::NativeBackdrop::default();
+        *self.theme.shadow.borrow_mut() = shadow::NativeShadow::default();
         if !self.hwnd.is_null() {
             unsafe {
                 DestroyWindow(self.hwnd);
@@ -2003,21 +2007,12 @@ impl Drop for StartupWindow {
 }
 
 impl PanelWindow {
-    fn sample_backdrop(&self) {
+    fn refresh_shadow(&self) {
         if let Some(theme) = &self.theme {
-            let targets = if self.page == Page::Home {
-                self.buttons
-                    .iter()
-                    .copied()
-                    .chain([self.children[0]])
-                    .collect::<Vec<_>>()
-            } else {
-                vec![self.hwnd]
-            };
             theme
-                .backdrop
+                .shadow
                 .borrow_mut()
-                .sample(self.hwnd, &targets, !theme.system_colors.get());
+                .refresh(self.hwnd, !theme.system_colors.get());
         }
     }
     fn create(&mut self, area: Rect) -> Result<(), String> {
@@ -2287,6 +2282,7 @@ impl PanelWindow {
             let page = self.page;
             if let Some(theme) = &self.theme {
                 theme.shortcut_page.set(page == Page::Shortcuts);
+                theme.shadow.borrow_mut().invalidate();
             }
             let mut client = Rect::default();
             GetClientRect(self.hwnd, &mut client);
@@ -2882,13 +2878,13 @@ pub fn run() -> Result<(), String> {
             }
             WM_TIMER if msg.hwnd.is_null() && msg.wparam == resources.timer => {
                 state.refresh(&desktops);
-                panel.sample_backdrop();
+                panel.refresh_shadow();
                 if !startup.hwnd.is_null() {
-                    startup.theme.backdrop.borrow_mut().sample(
-                        startup.hwnd,
-                        &[startup.wordmark],
-                        !startup.theme.system_colors.get(),
-                    );
+                    startup
+                        .theme
+                        .shadow
+                        .borrow_mut()
+                        .refresh(startup.hwnd, !startup.theme.system_colors.get());
                     startup.update(state.layout_verified(&desktops));
                 }
             }
@@ -2916,8 +2912,6 @@ pub fn run() -> Result<(), String> {
     Ok(())
 }
 
-#[path = "windows/backdrop.rs"]
-mod backdrop;
 #[path = "windows/distribution.rs"]
 mod distribution;
 #[path = "windows/shadow.rs"]
@@ -2925,6 +2919,9 @@ mod shadow;
 use distribution::DistributionBroker;
 pub use distribution::{distribution_message, http_get, installed_options, prepare_install};
 
+#[cfg(feature = "setup")]
+#[path = "windows/image.rs"]
+mod image;
 #[cfg(feature = "setup")]
 #[path = "windows/installer.rs"]
 mod installer;

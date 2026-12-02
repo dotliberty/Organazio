@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory=$true)][string]$Setup,
-    [Parameter(Mandatory=$true)][string]$Output
+    [Parameter(Mandatory=$true)][string]$Output,
+    [int]$ExistingProcessId = 0
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -21,10 +22,23 @@ public static class OrganazioPreviewProbe {
     [StructLayout(LayoutKind.Sequential)] public struct Bounds { public int Left, Top, Right, Bottom; }
 }
 '@
-$process = Start-Process -FilePath $Setup -ArgumentList '--preview' -PassThru
+$process = if ($ExistingProcessId) {
+    Get-Process -Id $ExistingProcessId
+} else {
+    Start-Process -FilePath $Setup -ArgumentList '--preview' -PassThru
+}
+if ($process.Path -ne [IO.Path]::GetFullPath($Setup)) { throw 'Refusing to inspect another executable' }
 if (-not $process.WaitForInputIdle(10000)) { throw 'Preview did not become ready' }
-$process.Refresh()
-$window = $process.MainWindowHandle
+# GDI+ may create an internal window before the setup's main window exists.
+# Wait only for this process's UI readiness, with a fixed five-second limit.
+$deadline = [DateTime]::UtcNow.AddSeconds(5)
+do {
+    $process.Refresh()
+    if ($process.HasExited) { throw 'Preview exited before its main window appeared' }
+    $window = $process.MainWindowHandle
+    if ($window -ne [IntPtr]::Zero) { break }
+    [Threading.Thread]::Sleep(50)
+} while ([DateTime]::UtcNow -lt $deadline)
 if ($window -eq [IntPtr]::Zero) { throw 'Preview window was not found' }
 [uint32]$owner = 0
 [void][OrganazioPreviewProbe]::GetWindowThreadProcessId($window, [ref]$owner)
@@ -54,9 +68,15 @@ $callback = [OrganazioPreviewProbe+EnumCallback]{
     param($hwnd,$data)
     $text = [System.Text.StringBuilder]::new(1024)
     [void][OrganazioPreviewProbe]::GetWindowText($hwnd,$text,$text.Capacity)
+    $controlBounds = New-Object OrganazioPreviewProbe+Bounds
+    [void][OrganazioPreviewProbe]::GetWindowRect($hwnd,[ref]$controlBounds)
     $controls.Add([pscustomobject]@{
         Id = [OrganazioPreviewProbe]::GetDlgCtrlID($hwnd)
         Text = $text.ToString()
+        X = $controlBounds.Left-$bounds.Left
+        Y = $controlBounds.Top-$bounds.Top
+        Width = $controlBounds.Right-$controlBounds.Left
+        Height = $controlBounds.Bottom-$controlBounds.Top
     })
     return $true
 }

@@ -2,7 +2,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![allow(dead_code)]
 
-mod backdrop;
 mod distribution;
 mod model;
 mod setup;
