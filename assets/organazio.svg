@@ -1,18 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="72 16 368 368">
   <g stroke="#14273d" stroke-width="12" stroke-linecap="round" stroke-linejoin="round">
-    <!-- A real four-window grid, with room for the mascot to break its silhouette. -->
-    <rect x="48" y="156" width="200" height="146" rx="22" fill="#d9eff5"/>
-    <rect x="264" y="156" width="200" height="146" rx="22" fill="#c6e7ef"/>
-    <rect x="48" y="318" width="200" height="146" rx="22" fill="#aed6e4"/>
-    <rect x="264" y="318" width="200" height="146" rx="22" fill="#d9eff5"/>
-    <path d="M56 198h184M272 198h184M56 360h184M272 360h184" fill="none" stroke-width="9"/>
     <!-- Horns and ears remain legible at small icon sizes. -->
     <path d="M175 148C146 120 148 72 176 48C177 84 198 88 209 117Z" fill="#fff0bd"/>
     <path d="M303 117C314 88 335 84 336 48C364 72 366 120 337 148Z" fill="#fff0bd"/>
     <path d="M162 169L96 137C96 186 121 213 157 215Z" fill="#35bbaa"/>
     <path d="M350 169L416 137C416 186 391 213 355 215Z" fill="#35bbaa"/>
     <path d="M137 171l21 12M375 171l-21 12" fill="none" stroke="#197f83" stroke-width="9"/>
-    <!-- Neck appears behind the lower grid edge. -->
+    <!-- A compact neck and chest complete the standalone mascot. -->
     <path d="M193 272C181 302 187 337 214 347H298C325 337 331 302 319 272Z" fill="#198b88"/>
     <path d="M232 290h48l12 51h-72Z" fill="#fff0bd" stroke-width="8"/>
     <!-- A rounded, angular anime-dragon face. -->
@@ -34,7 +28,7 @@
     <path d="M233 243v2M279 243v2" fill="none" stroke-width="8"/>
     <path d="M236 258Q256 272 276 258" fill="none" stroke-width="7"/>
     <path d="M270 263l-1 13l-10-10" fill="#fff9e9" stroke-width="4"/>
-    <!-- Paws visibly grip the two lower windows. -->
+    <!-- Paws remain part of the dragon, without window tiles. -->
     <path d="M137 316C137 290 151 280 169 288C184 281 197 296 196 321L190 344H145Z" fill="#43d2b0" stroke-width="10"/>
     <path d="M316 321C315 296 328 281 343 288C361 280 375 290 375 316L367 344H322Z" fill="#43d2b0" stroke-width="10"/>
     <path d="M155 323v12M176 323v12M336 323v12M357 323v12" fill="none" stroke="#197f83" stroke-width="6"/>

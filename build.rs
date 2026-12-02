@@ -37,6 +37,19 @@ fn resource(output: &mut Vec<u8>, kind: u16, name: u16, data: &[u8]) {
 fn main() {
     println!("cargo:rerun-if-env-changed=ORGANAZIO_SETUP_ENGINE");
     println!("cargo:rerun-if-env-changed=ORGANAZIO_UPDATE_PUBLIC_KEY_HEX");
+    println!("cargo:rerun-if-changed=installer/update-public-key.hex");
+    let public = env::var("ORGANAZIO_UPDATE_PUBLIC_KEY_HEX")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| fs::read_to_string("installer/update-public-key.hex").ok());
+    if let Some(public) = public {
+        let public = public.trim();
+        assert!(
+            public.len() == 64 && public.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid update PUBLIC key"
+        );
+        println!("cargo:rustc-env=ORGANAZIO_UPDATE_PUBLIC_KEY_HEX={public}");
+    }
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
     let payload = if let Some(path) = env::var_os("ORGANAZIO_SETUP_ENGINE") {
         println!("cargo:rerun-if-changed={}", PathBuf::from(&path).display());
