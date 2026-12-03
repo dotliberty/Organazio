@@ -1,7 +1,7 @@
 //! Native coordination. Unsafe boundaries stay in this module and its children.
 use crate::model::{
     bounds_match, centered_rect, drag_position, floating_rect, neighbor, popup_rect, reconcile,
-    Direction, GridLayout, Rect, StartupGate,
+    Direction, GridLayout, LoweringPolicy, Rect, StartupGate,
 };
 use crate::shortcuts::{help_sections, Action, ActionSource, Language, BINDINGS, MENU_ACTIONS};
 use crate::theme::{Palette, Theme, WORDMARK};
@@ -389,12 +389,18 @@ struct Observed {
 struct Snapshot {
     desktop: Guid,
     windows: Vec<Observed>,
+    elevated: Vec<WindowId>,
+    inaccessible: Vec<(WindowId, access::AccessError)>,
 }
 
 struct Enumeration<'a> {
     desktops: &'a DesktopManager,
     desktop: Guid,
     windows: Vec<Observed>,
+    elevated: Vec<WindowId>,
+    inaccessible: Vec<(WindowId, access::AccessError)>,
+    own_integrity: Result<u32, access::AccessError>,
+    integrity: BTreeMap<u32, Result<u32, access::AccessError>>,
     failed: bool,
 }
 
@@ -423,7 +429,7 @@ unsafe fn set_window_style(hwnd: Hwnd, index: i32, value: u32) -> bool {
     }
 }
 
-fn manageable(hwnd: Hwnd) -> bool {
+fn observable(hwnd: Hwnd) -> bool {
     // SAFETY: these queries accept invalid handles and report failure.
     unsafe {
         let style = window_style(hwnd, -16);
@@ -433,8 +439,6 @@ fn manageable(hwnd: Hwnd) -> bool {
             && hwnd != GetShellWindow()
             && IsWindowVisible(hwnd) != 0
             && IsIconic(hwnd) == 0
-            && GetWindow(hwnd, 4).is_null()
-            && style & 0x00040000 != 0 // WS_THICKFRAME
             && style & 0x40000000 == 0 // WS_CHILD
             && extended & (0x80 | 0x08000000) == 0 // TOOLWINDOW, NOACTIVATE
             && GetWindowThreadProcessId(hwnd, &mut pid) != 0
@@ -442,18 +446,53 @@ fn manageable(hwnd: Hwnd) -> bool {
     }
 }
 
+fn tile_style(hwnd: Hwnd) -> bool {
+    // SAFETY: чтение стилей и владельца не меняет окно.
+    unsafe { GetWindow(hwnd, 4).is_null() && window_style(hwnd, -16) & 0x00040000 != 0 }
+}
+
+fn manageable(hwnd: Hwnd) -> bool {
+    if !observable(hwnd) || !tile_style(hwnd) {
+        return false;
+    }
+    let mut pid = 0;
+    // SAFETY: локальный выходной PID; HWND проверяется повторно в classify.
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    access::can_manage(WindowId {
+        hwnd: hwnd as isize,
+        pid,
+    })
+}
+
 unsafe extern "system" fn enumerate(hwnd: Hwnd, data: isize) -> i32 {
     // SAFETY: EnumWindows synchronously forwards the original Enumeration pointer.
     let context = unsafe { &mut *(data as *mut Enumeration<'_>) };
     // SAFETY: these Win32 queries accept HWNDs supplied by EnumWindows.
     unsafe {
-        if !manageable(hwnd) || IsZoomed(hwnd) != 0 {
+        if !observable(hwnd) {
             return 1;
         }
         let mut pid = 0;
         if GetWindowThreadProcessId(hwnd, &mut pid) == 0 {
             context.failed = true;
             return 0;
+        }
+        let id = WindowId {
+            hwnd: hwnd as isize,
+            pid,
+        };
+        let integrity = *context
+            .integrity
+            .entry(pid)
+            .or_insert_with(|| access::process_integrity(pid));
+        if !id.live() {
+            return 1;
+        }
+        let access = access::compare(context.own_integrity, integrity);
+        if access != access::WindowAccess::HigherIntegrity
+            && (!tile_style(hwnd) || IsZoomed(hwnd) != 0)
+        {
+            return 1;
         }
         match context.desktops.contains(hwnd) {
             Some(false) => return 1,
@@ -479,6 +518,17 @@ unsafe extern "system" fn enumerate(hwnd: Hwnd, data: isize) -> i32 {
         if cloaked != 0 {
             return 1;
         }
+        match access {
+            access::WindowAccess::HigherIntegrity => {
+                context.elevated.push(id);
+                return 1;
+            }
+            access::WindowAccess::Unknown(error) => {
+                context.inaccessible.push((id, error));
+                return 1;
+            }
+            access::WindowAccess::Manageable => {}
+        }
         let monitor = MonitorFromWindow(hwnd, 2);
         let mut info = MonitorInfo {
             size: size_of::<MonitorInfo>() as u32,
@@ -491,10 +541,7 @@ unsafe extern "system" fn enumerate(hwnd: Hwnd, data: isize) -> i32 {
             return 0;
         }
         context.windows.push(Observed {
-            id: WindowId {
-                hwnd: hwnd as isize,
-                pid,
-            },
+            id,
             monitor: monitor as isize,
             area: info.work,
         });
@@ -508,6 +555,10 @@ fn snapshot(desktops: &DesktopManager) -> Option<Snapshot> {
         desktops,
         desktop,
         windows: Vec::new(),
+        elevated: Vec::new(),
+        inaccessible: Vec::new(),
+        own_integrity: access::own_integrity(),
+        integrity: BTreeMap::new(),
         failed: false,
     };
     // SAFETY: context outlives the synchronous EnumWindows call.
@@ -516,10 +567,134 @@ fn snapshot(desktops: &DesktopManager) -> Option<Snapshot> {
         return None;
     }
     context.windows.sort_by_key(|window| window.id);
+    context.elevated.sort();
+    context.inaccessible.sort_by_key(|&(id, _)| id);
     Some(Snapshot {
         desktop,
         windows: context.windows,
+        elevated: context.elevated,
+        inaccessible: context.inaccessible,
     })
+}
+
+fn z_order() -> Option<Vec<WindowId>> {
+    unsafe extern "system" fn collect(hwnd: Hwnd, data: isize) -> i32 {
+        // SAFETY: EnumWindows синхронно передаёт нашу ссылку; она не сохраняется.
+        let windows = unsafe { &mut *(data as *mut Vec<WindowId>) };
+        let mut pid = 0;
+        // SAFETY: HWND получен от EnumWindows, PID записывается в локальную переменную.
+        if unsafe { GetWindowThreadProcessId(hwnd, &mut pid) } != 0 {
+            windows.push(WindowId {
+                hwnd: hwnd as isize,
+                pid,
+            });
+        }
+        1
+    }
+    let mut windows = Vec::new();
+    // SAFETY: windows живёт дольше синхронного перечисления.
+    (unsafe { EnumWindows(collect, (&mut windows as *mut Vec<WindowId>) as isize) } != 0)
+        .then_some(windows)
+}
+
+fn lower_window(id: WindowId) -> Result<(), String> {
+    if !access::can_manage(id) {
+        return Err("недостаточные или неизвестные права".into());
+    }
+    let order = z_order().ok_or("не удалось прочитать порядок окон")?;
+    // SAFETY: проверки не изменяют окна; связанные окна исключаются целиком.
+    unsafe {
+        if !id.live()
+            || IsWindowVisible(id.handle()) == 0
+            || IsIconic(id.handle()) != 0
+            || IsZoomed(id.handle()) != 0
+            || window_style(id.handle(), -20) & 8 != 0
+            || !tile_style(id.handle())
+            || order
+                .iter()
+                .any(|other| GetWindow(other.handle(), 4) == id.handle())
+        {
+            return Err("слой, состояние или связанные окна не допускают опускание".into());
+        }
+        let mut before = Rect::default();
+        if GetWindowRect(id.handle(), &mut before) == 0 {
+            return Err(last_error("не удалось прочитать границы"));
+        }
+        let foreground = GetForegroundWindow();
+        if SetWindowPos(id.handle(), 1isize as Hwnd, 0, 0, 0, 0, 0x0013) == 0 {
+            return Err(last_error("Windows отклонила опускание"));
+        }
+        let mut after = Rect::default();
+        if GetWindowRect(id.handle(), &mut after) == 0
+            || before != after
+            || GetForegroundWindow() != foreground
+        {
+            return Err("изменились границы или фокус во время опускания".into());
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct LoweringReport {
+    accepted: Vec<WindowId>,
+    failed: usize,
+    verified: bool,
+}
+
+fn lower_tiled_once(
+    desktops: &DesktopManager,
+    current: &Snapshot,
+    selected: &[WindowId],
+) -> LoweringReport {
+    let mut report = LoweringReport {
+        accepted: Vec::new(),
+        failed: 0,
+        verified: false,
+    };
+    let Some(order) = z_order() else {
+        report.failed = selected.len();
+        return report;
+    };
+    for id in order.into_iter().filter(|id| selected.contains(id)) {
+        if desktops.current() != Some(current.desktop)
+            || desktops.contains(id.handle()) != Some(true)
+            || desktops.desktop(id.handle()) != Some(current.desktop)
+        {
+            report.failed += 1;
+            continue;
+        }
+        // Floating исключён вызывающей стороной; чужой topmost никогда не снимается.
+        if unsafe { window_style(id.handle(), -20) } & 8 != 0 {
+            continue;
+        }
+        match lower_window(id) {
+            Ok(()) => report.accepted.push(id),
+            Err(error) => {
+                report.failed += 1;
+                eprintln!("Organazio: окно PID {} не опущено: {error}", id.pid);
+            }
+        }
+    }
+    if let Some(after) = z_order() {
+        let remaining: Vec<_> = after
+            .iter()
+            .filter(|id| report.accepted.contains(id))
+            .copied()
+            .collect();
+        let protected_above = current.elevated.iter().all(|id| {
+            let Some(protected) = after.iter().position(|window| window == id) else {
+                return true; // Закрытое окно не удерживает слой.
+            };
+            remaining
+                .iter()
+                .all(|id| after.iter().position(|window| window == id).unwrap() > protected)
+        });
+        report.verified = remaining == report.accepted
+            && protected_above
+            && desktops.current() == Some(current.desktop);
+    }
+    report
 }
 
 #[derive(Default)]
@@ -609,6 +784,7 @@ struct State {
     dragging: Option<isize>,
     resize: Option<ResizeSession>,
     dirty: bool,
+    lowering: LoweringPolicy<Guid, WindowId>,
 }
 
 impl State {
@@ -622,6 +798,7 @@ impl State {
             dragging: None,
             resize: None,
             dirty: true,
+            lowering: LoweringPolicy::default(),
         }
     }
 
@@ -817,6 +994,15 @@ impl State {
             return;
         }
         self.floating.retain(|id, _| id.live());
+        for &(id, error) in &current.inaccessible {
+            if !self
+                .applied
+                .as_ref()
+                .is_some_and(|old| old.inaccessible.contains(&(id, error)))
+            {
+                eprintln!("Organazio: окно PID {} исключено: {error:?}", id.pid);
+            }
+        }
         // Preserve other desktops' order without accumulating dead handles.
         self.groups.retain(|_, group| group.retain(|id| id.live()));
         let mut groups: BTreeMap<isize, (Rect, Vec<WindowId>)> = BTreeMap::new();
@@ -854,6 +1040,21 @@ impl State {
             }
         }
         self.dirty = !success;
+        let tiled: Vec<_> = current
+            .windows
+            .iter()
+            .filter(|window| !self.is_floating(window.id))
+            .map(|window| window.id)
+            .collect();
+        let selected = self
+            .lowering
+            .observe(current.desktop, &current.elevated, &tiled);
+        if !selected.is_empty() {
+            let report = lower_tiled_once(desktops, &current, &selected);
+            if report.failed != 0 || !report.verified {
+                eprintln!("Organazio: однократное опускание: {report:?}");
+            }
+        }
         self.applied = Some(current);
     }
 
@@ -861,6 +1062,7 @@ impl State {
         if matches!(action, Action::TogglePause) {
             self.paused = !self.paused;
             self.resize = None;
+            self.lowering.reset();
             eprintln!(
                 "Organazio: {}",
                 if self.paused {
@@ -990,7 +1192,7 @@ impl Drop for State {
 
 fn set_topmost(id: WindowId, topmost: bool) -> bool {
     // SAFETY: validate HWND/PID before changing only the window's Z-order.
-    id.live()
+    access::can_manage(id)
         && unsafe {
             SetWindowPos(
                 id.handle(),
@@ -1030,7 +1232,7 @@ fn position(id: WindowId, cell: Rect) -> bool {
 }
 
 fn position_with_layer(id: WindowId, cell: Rect, topmost: Option<bool>) -> bool {
-    if !id.live() {
+    if !access::can_manage(id) {
         return false;
     }
     // SAFETY: validated HWND; output RECTs are valid stack variables.
@@ -2840,6 +3042,7 @@ pub fn run() -> Result<(), String> {
                     0x000a => state.begin_interaction(msg.lparam, &desktops),
                     0x000b => state.finish_interaction(msg.lparam, &desktops),
                     0x8001 => {
+                        state.lowering.forget(|id| id.hwnd == msg.lparam);
                         state.floating.retain(|id, _| id.hwnd != msg.lparam);
                         state
                             .groups
@@ -2912,6 +3115,8 @@ pub fn run() -> Result<(), String> {
     Ok(())
 }
 
+#[path = "windows/access.rs"]
+mod access;
 #[path = "windows/distribution.rs"]
 mod distribution;
 #[path = "windows/shadow.rs"]

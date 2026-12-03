@@ -92,7 +92,7 @@ pub fn http_get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
     // synchronous calls. TLS certificate validation is never disabled.
     unsafe {
         let session = HttpHandle(WinHttpOpen(
-            wide("Organazio/1.3.4").as_ptr(),
+            wide(concat!("Organazio/", env!("CARGO_PKG_VERSION"))).as_ptr(),
             4,
             null(),
             null(),

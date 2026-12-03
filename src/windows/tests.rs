@@ -3,10 +3,129 @@ const CAPTURE_WIDTH: i32 = 1200;
 const CAPTURE_HEIGHT: i32 = 800;
 
 #[test]
+#[ignore = "read-only snapshot of current desktop; optionally requires ORGANAZIO_TEST_ELEVATED_PID"]
+fn native_access_snapshot_excludes_higher_integrity_from_grid() {
+    struct ComGuard;
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            // SAFETY: освобождается только COM-инициализация этого тестового потока.
+            unsafe { CoUninitialize() };
+        }
+    }
+    // SAFETY: тестовый поток не создаёт и не переставляет рабочие окна.
+    assert!(unsafe { CoInitializeEx(null(), 2) } >= 0);
+    let _com = ComGuard;
+    let desktops = DesktopManager::new().unwrap();
+    let current = snapshot(&desktops).expect("нужен определённый текущий рабочий стол");
+    for window in &current.windows {
+        assert!(access::can_manage(window.id));
+        assert!(!current.elevated.contains(&window.id));
+        assert!(!current.inaccessible.iter().any(|&(id, _)| id == window.id));
+    }
+    if let Ok(pid) = std::env::var("ORGANAZIO_TEST_ELEVATED_PID") {
+        let pid: u32 = pid.parse().unwrap();
+        assert!(current.elevated.iter().any(|id| id.pid == pid));
+        assert!(current.windows.iter().all(|window| window.id.pid != pid));
+    }
+    let mut groups: BTreeMap<isize, Group> = BTreeMap::new();
+    for window in &current.windows {
+        groups
+            .entry(window.monitor)
+            .or_default()
+            .order
+            .push(window.id);
+    }
+    assert_eq!(
+        groups
+            .values()
+            .map(|group| group.order.len())
+            .sum::<usize>(),
+        current.windows.len()
+    );
+    println!(
+        "snapshot: managed={}, elevated={:?}, unknown={}",
+        current.windows.len(),
+        current.elevated,
+        current.inaccessible.len()
+    );
+}
+
+#[test]
+#[ignore = "opt-in Z-order checks; only own off-screen tool windows are modified"]
+fn native_lowering_preserves_bounds_focus_order_and_topmost() {
+    struct TestWindow(WindowId);
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            // SAFETY: тест уничтожает только созданные им HWND.
+            unsafe { DestroyWindow(self.0.handle()) };
+        }
+    }
+    fn create(owner: Hwnd) -> TestWindow {
+        // SAFETY: стандартный класс STATIC, без активации и вне видимой области.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0x08000080, // NOACTIVATE | TOOLWINDOW: работающий менеджер их не трогает.
+                wide("STATIC").as_ptr(),
+                wide("Organazio native Z-order test").as_ptr(),
+                0x10000000 | 0x00cf0000, // VISIBLE | OVERLAPPEDWINDOW
+                -30000,
+                -30000,
+                240,
+                160,
+                owner,
+                null_mut(),
+                GetModuleHandleW(null()),
+                null_mut(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        TestWindow(WindowId {
+            hwnd: hwnd as isize,
+            // SAFETY: только чтение PID.
+            pid: unsafe { GetCurrentProcessId() },
+        })
+    }
+    let first = create(null_mut());
+    let second = create(null_mut());
+    let anchor = create(null_mut());
+    let all = z_order().unwrap();
+    let expected: Vec<_> = all
+        .iter()
+        .filter(|&&id| id == first.0 || id == second.0)
+        .copied()
+        .collect();
+    assert_eq!(expected.len(), 2);
+    let foreground = unsafe { GetForegroundWindow() };
+    for &id in &expected {
+        assert!(access::can_manage(id));
+        lower_window(id).unwrap();
+    }
+    let after = z_order().unwrap();
+    let rank = |id| after.iter().position(|&other| other == id).unwrap();
+    assert!(rank(anchor.0) < rank(first.0) && rank(anchor.0) < rank(second.0));
+    assert!(rank(expected[0]) < rank(expected[1]));
+    assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+    assert!(set_topmost(first.0, true));
+    assert!(lower_window(first.0).is_err());
+    assert_ne!(unsafe { window_style(first.0.handle(), -20) } & 8, 0);
+    assert!(set_topmost(first.0, false));
+    let owned = create(first.0.handle());
+    assert!(lower_window(first.0).is_err());
+    assert!(lower_window(owned.0).is_err());
+    assert!(lower_window(WindowId { pid: 0, ..second.0 }).is_err());
+    let stale = second.0;
+    drop(second);
+    assert!(lower_window(stale).is_err());
+    assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+}
+
+#[test]
 fn resize_start_ignores_queued_location_dirtiness_but_not_changed_context() {
     let current = Snapshot {
         desktop: Guid::default(),
         windows: Vec::new(),
+        elevated: Vec::new(),
+        inaccessible: Vec::new(),
     };
     let mut state = State::new();
     state.applied = Some(current.clone());
@@ -39,6 +158,8 @@ fn resize_preview_is_absolute_reversible_and_does_not_mutate_initial_layout() {
         snapshot: Snapshot {
             desktop: Guid::default(),
             windows: Vec::new(),
+            elevated: Vec::new(),
+            inaccessible: Vec::new(),
         },
         monitor: 10,
         area,
@@ -98,6 +219,8 @@ fn resize_promotion_latches_for_one_gesture_without_changing_slot_order() {
         snapshot: Snapshot {
             desktop: Guid::default(),
             windows: Vec::new(),
+            elevated: Vec::new(),
+            inaccessible: Vec::new(),
         },
         monitor: 10,
         area,
@@ -185,6 +308,8 @@ fn resize_context_rejects_desktop_monitor_membership_pid_and_order_changes() {
             monitor: 10,
             area,
         }],
+        elevated: Vec::new(),
+        inaccessible: Vec::new(),
     };
     let candidate = ResizeSession {
         id,

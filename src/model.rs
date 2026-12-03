@@ -34,6 +34,57 @@ pub enum Direction {
     Right,
 }
 
+/// Однократные попытки опустить плиточные окна; порядок и фокус не являются контекстом.
+#[derive(Debug)]
+pub struct LoweringPolicy<C, W> {
+    context: Option<C>,
+    elevated: Vec<W>,
+    attempted: Vec<W>,
+}
+
+impl<C, W> Default for LoweringPolicy<C, W> {
+    fn default() -> Self {
+        Self {
+            context: None,
+            elevated: Vec::new(),
+            attempted: Vec::new(),
+        }
+    }
+}
+
+impl<C: Eq, W: Eq + Copy> LoweringPolicy<C, W> {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn forget(&mut self, mut removed: impl FnMut(&W) -> bool) {
+        self.elevated.retain(|id| !removed(id));
+        self.attempted.retain(|id| !removed(id));
+    }
+
+    pub fn observe(&mut self, context: C, elevated: &[W], tiled: &[W]) -> Vec<W> {
+        if self.context.as_ref() != Some(&context)
+            || elevated.iter().any(|id| !self.elevated.contains(id))
+        {
+            self.attempted.clear();
+        }
+        self.context = Some(context);
+        self.elevated = elevated.to_vec();
+        self.attempted.retain(|id| tiled.contains(id));
+        if elevated.is_empty() {
+            self.attempted.clear();
+            return Vec::new();
+        }
+        let selected: Vec<_> = tiled
+            .iter()
+            .copied()
+            .filter(|id| !self.attempted.contains(id))
+            .collect();
+        self.attempted.extend(&selected);
+        selected
+    }
+}
+
 /// Equal-height rows; an incomplete last row fills the available width.
 pub fn grid(area: Rect, count: usize, gap: i32) -> Vec<Rect> {
     GridLayout::new(count).cells(area, gap)
@@ -587,6 +638,67 @@ pub fn drag_position(origin: (i32, i32), pressed: (i32, i32), cursor: (i32, i32)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lowering_is_once_per_window_not_once_per_focus_order_or_resize() {
+        let mut policy = LoweringPolicy::default();
+        assert!(policy.observe(1, &[], &[10, 20]).is_empty());
+        assert_eq!(policy.observe(1, &[99], &[10, 20]), vec![10, 20]);
+        assert!(policy.observe(1, &[99], &[20, 10]).is_empty());
+        assert!(policy.observe(1, &[99], &[10, 20]).is_empty());
+        assert_eq!(policy.observe(1, &[99], &[10, 20, 30]), vec![30]);
+        assert!(policy.observe(1, &[99], &[30, 20, 10]).is_empty());
+    }
+
+    #[test]
+    fn lowering_restarts_for_new_protected_window_but_not_its_removal() {
+        let mut policy = LoweringPolicy::default();
+        assert_eq!(policy.observe(1, &[90], &[10]), vec![10]);
+        assert_eq!(policy.observe(1, &[90, 91], &[10]), vec![10]);
+        assert!(policy.observe(1, &[91], &[10]).is_empty());
+        assert!(policy.observe(1, &[], &[10]).is_empty());
+        assert_eq!(policy.observe(1, &[91], &[10]), vec![10]);
+    }
+
+    #[test]
+    fn lowering_resets_for_desktop_resume_and_returning_tiled_window() {
+        let mut policy = LoweringPolicy::default();
+        assert_eq!(policy.observe(1, &[90], &[10, 20]), vec![10, 20]);
+        assert_eq!(policy.observe(2, &[90], &[10]), vec![10]);
+        assert_eq!(policy.observe(1, &[90], &[10]), vec![10]);
+        policy.reset();
+        assert_eq!(policy.observe(1, &[90], &[10]), vec![10]);
+        assert!(policy.observe(1, &[90], &[]).is_empty());
+        assert_eq!(policy.observe(1, &[90], &[10]), vec![10]);
+    }
+
+    #[test]
+    fn lowering_forgets_destroyed_id_and_marks_failed_attempts_once() {
+        let mut policy = LoweringPolicy::default();
+        assert_eq!(policy.observe(1, &[90], &[10, 20]), vec![10, 20]);
+        // Отказ нативной операции не сбрасывает попытку.
+        assert!(policy.observe(1, &[90], &[10, 20]).is_empty());
+        policy.forget(|id| *id == 10);
+        assert_eq!(policy.observe(1, &[90], &[10, 20]), vec![10]);
+        policy.forget(|id| *id == 90);
+        assert_eq!(policy.observe(1, &[90], &[10, 20]), vec![10, 20]);
+    }
+
+    #[test]
+    fn lowering_identity_includes_pid_and_protected_order_does_not_matter() {
+        let mut policy = LoweringPolicy::default();
+        assert_eq!(
+            policy.observe(1, &[(90, 1), (91, 1)], &[(10, 1)]),
+            vec![(10, 1)]
+        );
+        assert!(policy
+            .observe(1, &[(91, 1), (90, 1)], &[(10, 1)])
+            .is_empty());
+        assert_eq!(
+            policy.observe(1, &[(90, 1), (91, 1)], &[(10, 2)]),
+            vec![(10, 2)]
+        );
+    }
 
     #[test]
     fn startup_waits_for_a_full_second_and_resets_on_failure_or_missing_checks() {
