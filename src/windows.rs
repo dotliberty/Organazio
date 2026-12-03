@@ -1,12 +1,12 @@
 //! Native coordination. Unsafe boundaries stay in this module and its children.
 use crate::model::{
     bounds_match, centered_rect, drag_position, floating_rect, neighbor, popup_rect, reconcile,
-    Direction, GridLayout, LoweringPolicy, Rect, StartupGate,
+    Direction, GridLayout, Rect, StartupGate,
 };
 use crate::shortcuts::{help_sections, Action, ActionSource, Language, BINDINGS, MENU_ACTIONS};
 use crate::theme::{Palette, Theme, WORDMARK};
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
@@ -577,162 +577,6 @@ fn snapshot(desktops: &DesktopManager) -> Option<Snapshot> {
     })
 }
 
-fn z_order() -> Option<Vec<WindowId>> {
-    unsafe extern "system" fn collect(hwnd: Hwnd, data: isize) -> i32 {
-        // SAFETY: EnumWindows синхронно передаёт нашу ссылку; она не сохраняется.
-        let windows = unsafe { &mut *(data as *mut Vec<WindowId>) };
-        let mut pid = 0;
-        // SAFETY: HWND получен от EnumWindows, PID записывается в локальную переменную.
-        if unsafe { GetWindowThreadProcessId(hwnd, &mut pid) } != 0 {
-            windows.push(WindowId {
-                hwnd: hwnd as isize,
-                pid,
-            });
-        }
-        1
-    }
-    let mut windows = Vec::new();
-    // SAFETY: windows живёт дольше синхронного перечисления.
-    (unsafe { EnumWindows(collect, (&mut windows as *mut Vec<WindowId>) as isize) } != 0)
-        .then_some(windows)
-}
-
-fn lower_window(id: WindowId) -> Result<(), String> {
-    // Активное окно нельзя оставлять foreground, но уводить за другие окна.
-    if unsafe { GetForegroundWindow() } == id.handle() {
-        return Err("активное окно сохраняет приоритет".into());
-    }
-    if !access::can_manage(id) {
-        return Err("недостаточные или неизвестные права".into());
-    }
-    let order = z_order().ok_or("не удалось прочитать порядок окон")?;
-    // SAFETY: проверки не изменяют окна; связанные окна исключаются целиком.
-    unsafe {
-        let mut family = vec![id];
-        loop {
-            let count = family.len();
-            for &other in &order {
-                if !family.contains(&other)
-                    && family
-                        .iter()
-                        .any(|owner| GetWindow(other.handle(), 4) == owner.handle())
-                {
-                    family.push(other);
-                }
-            }
-            if family.len() == count {
-                break;
-            }
-        }
-        let linked_surface = family.iter().skip(1).any(|other| {
-            // HWND_BOTTOM может снять topmost даже со скрытого owned-окна.
-            if window_style(other.handle(), -20) & 8 != 0 {
-                return true;
-            }
-            if IsWindowVisible(other.handle()) == 0 {
-                return false;
-            }
-            let mut bounds = Rect::default();
-            GetWindowRect(other.handle(), &mut bounds) == 0
-                || (bounds.width() > 0 && bounds.height() > 0)
-        });
-        if !id.live()
-            || IsWindowVisible(id.handle()) == 0
-            || IsIconic(id.handle()) != 0
-            || IsZoomed(id.handle()) != 0
-            || window_style(id.handle(), -20) & 8 != 0
-            || !tile_style(id.handle())
-            || linked_surface
-        {
-            return Err("слой, состояние или связанные окна не допускают опускание".into());
-        }
-        let mut before = Rect::default();
-        if GetWindowRect(id.handle(), &mut before) == 0 {
-            return Err(last_error("не удалось прочитать границы"));
-        }
-        let foreground = GetForegroundWindow();
-        if foreground == id.handle() {
-            return Err("окно стало активным во время проверки".into());
-        }
-        if SetWindowPos(id.handle(), 1isize as Hwnd, 0, 0, 0, 0, 0x0013) == 0 {
-            return Err(last_error("Windows отклонила опускание"));
-        }
-        let mut after = Rect::default();
-        if GetWindowRect(id.handle(), &mut after) == 0
-            || before != after
-            || GetForegroundWindow() != foreground
-        {
-            return Err("изменились границы или фокус во время опускания".into());
-        }
-    }
-    Ok(())
-}
-
-#[derive(Debug)]
-struct LoweringReport {
-    accepted: Vec<WindowId>,
-    failed: usize,
-    verified: bool,
-}
-
-fn lower_tiled_once(
-    desktops: &DesktopManager,
-    current: &Snapshot,
-    selected: &[WindowId],
-) -> LoweringReport {
-    let mut report = LoweringReport {
-        accepted: Vec::new(),
-        failed: 0,
-        verified: false,
-    };
-    let Some(order) = z_order() else {
-        report.failed = selected.len();
-        return report;
-    };
-    for id in order.into_iter().filter(|id| selected.contains(id)) {
-        if unsafe { GetForegroundWindow() } == id.handle() {
-            continue;
-        }
-        if desktops.current() != Some(current.desktop)
-            || desktops.contains(id.handle()) != Some(true)
-            || desktops.desktop(id.handle()) != Some(current.desktop)
-        {
-            report.failed += 1;
-            continue;
-        }
-        // Floating исключён вызывающей стороной; чужой topmost никогда не снимается.
-        if unsafe { window_style(id.handle(), -20) } & 8 != 0 {
-            continue;
-        }
-        match lower_window(id) {
-            Ok(()) => report.accepted.push(id),
-            Err(error) => {
-                report.failed += 1;
-                eprintln!("Organazio: окно PID {} не опущено: {error}", id.pid);
-            }
-        }
-    }
-    if let Some(after) = z_order() {
-        let remaining: Vec<_> = after
-            .iter()
-            .filter(|id| report.accepted.contains(id))
-            .copied()
-            .collect();
-        let protected_above = current.elevated.iter().all(|id| {
-            let Some(protected) = after.iter().position(|window| window == id) else {
-                return true; // Закрытое окно не удерживает слой.
-            };
-            remaining
-                .iter()
-                .all(|id| after.iter().position(|window| window == id).unwrap() > protected)
-        });
-        report.verified = remaining == report.accepted
-            && protected_above
-            && desktops.current() == Some(current.desktop);
-    }
-    report
-}
-
 #[derive(Default)]
 struct Group {
     order: Vec<WindowId>,
@@ -813,33 +657,35 @@ impl ResizeSession {
 
 struct State {
     groups: BTreeMap<(Guid, isize), Group>,
-    floating: BTreeMap<WindowId, bool>,
+    floating: BTreeSet<WindowId>,
     pending: Option<Snapshot>,
     applied: Option<Snapshot>,
     paused: bool,
     dragging: Option<isize>,
     resize: Option<ResizeSession>,
     dirty: bool,
-    lowering: LoweringPolicy<Guid, WindowId>,
+    layers: layers::NativeLayers,
+    layers_dirty: bool,
 }
 
 impl State {
     fn new() -> Self {
         Self {
             groups: BTreeMap::new(),
-            floating: BTreeMap::new(),
+            floating: BTreeSet::new(),
             pending: None,
             applied: None,
             paused: false,
             dragging: None,
             resize: None,
             dirty: true,
-            lowering: LoweringPolicy::default(),
+            layers: layers::NativeLayers::default(),
+            layers_dirty: true,
         }
     }
 
     fn is_floating(&self, id: WindowId) -> bool {
-        self.floating.contains_key(&id)
+        self.floating.contains(&id)
     }
 
     fn can_begin_resize(&self, current: &Snapshot) -> bool {
@@ -1005,7 +851,7 @@ impl State {
             return;
         }
         // At idle, check only the desktop GUID and work areas without enumeration.
-        if !self.dirty {
+        if !self.dirty && !self.layers_dirty {
             if let Some(applied) = &self.applied {
                 if desktops.current() == Some(applied.desktop)
                     && applied
@@ -1027,9 +873,11 @@ impl State {
             return;
         }
         if !self.dirty && self.applied.as_ref() == Some(&current) {
+            self.layers.refresh(desktops, &current, &self.floating);
+            self.layers_dirty = false;
             return;
         }
-        self.floating.retain(|id, _| id.live());
+        self.floating.retain(|id| id.live());
         for &(id, error) in &current.inaccessible {
             if !self
                 .applied
@@ -1076,26 +924,8 @@ impl State {
             }
         }
         self.dirty = !success;
-        let tiled: Vec<_> = current
-            .windows
-            .iter()
-            .filter(|window| !self.is_floating(window.id))
-            .map(|window| window.id)
-            .collect();
-        let foreground = unsafe { GetForegroundWindow() };
-        let focused = tiled.iter().copied().find(|id| id.handle() == foreground);
-        let selected =
-            self.lowering
-                .observe_except(current.desktop, &current.elevated, &tiled, focused);
-        if !selected.is_empty() {
-            let report = lower_tiled_once(desktops, &current, &selected);
-            eprintln!(
-                "Organazio: однократное опускание: принято={}, отказов={}, проверено={}",
-                report.accepted.len(),
-                report.failed,
-                report.verified
-            );
-        }
+        self.layers.refresh(desktops, &current, &self.floating);
+        self.layers_dirty = false;
         self.applied = Some(current);
     }
 
@@ -1103,7 +933,12 @@ impl State {
         if matches!(action, Action::TogglePause) {
             self.paused = !self.paused;
             self.resize = None;
-            self.lowering.reset();
+            if self.paused {
+                self.layers.restore();
+            } else {
+                self.layers.reset();
+            }
+            self.layers_dirty = true;
             eprintln!(
                 "Organazio: {}",
                 if self.paused {
@@ -1165,12 +1000,8 @@ impl State {
             return;
         };
         if matches!(action, Action::ToggleFloating | Action::Tile) {
-            if let Some(&original_topmost) = self.floating.get(&window.id) {
-                if set_topmost(window.id, original_topmost) {
-                    self.floating.remove(&window.id);
-                } else {
-                    eprintln!("Organazio: could not restore the window's original layer");
-                }
+            if self.floating.remove(&window.id) {
+                // Слой назначит общая политика; возвращается только участие в геометрии.
             } else if matches!(action, Action::ToggleFloating) {
                 let Some(before) = visible_bounds(window.id) else {
                     return;
@@ -1178,15 +1009,14 @@ impl State {
                 let Some(target) = floating_rect(window.area, before) else {
                     return;
                 };
-                // SAFETY: read the style of the validated current window.
-                let original_topmost = unsafe { window_style(foreground, -20) } & 8 != 0;
-                if position_with_layer(window.id, target, Some(true)) {
-                    self.floating.insert(window.id, original_topmost);
+                if position(window.id, target) {
+                    self.floating.insert(window.id);
                 } else {
                     eprintln!("Organazio: could not move the window to the floating layer");
                 }
             }
             self.dirty = true;
+            self.layers_dirty = true;
             return;
         }
         let Some(group) = self.groups.get_mut(&(current.desktop, window.monitor)) else {
@@ -1221,16 +1051,7 @@ impl State {
     }
 }
 
-impl Drop for State {
-    fn drop(&mut self) {
-        for (&id, &original_topmost) in &self.floating {
-            if id.live() && !set_topmost(id, original_topmost) {
-                eprintln!("Organazio: could not restore a floating window's original layer");
-            }
-        }
-    }
-}
-
+#[cfg(test)]
 fn set_topmost(id: WindowId, topmost: bool) -> bool {
     // SAFETY: validate HWND/PID before changing only the window's Z-order.
     access::can_manage(id)
@@ -1269,10 +1090,6 @@ fn visible_bounds(id: WindowId) -> Option<Rect> {
 }
 
 fn position(id: WindowId, cell: Rect) -> bool {
-    position_with_layer(id, cell, None)
-}
-
-fn position_with_layer(id: WindowId, cell: Rect, topmost: Option<bool>) -> bool {
     if !access::can_manage(id) {
         return false;
     }
@@ -1288,7 +1105,7 @@ fn position_with_layer(id: WindowId, cell: Rect, topmost: Option<bool>) -> bool 
         if GetWindowRect(id.handle(), &mut outer) == 0 {
             return false;
         }
-        if visible == cell && topmost.is_none() {
+        if visible == cell {
             return true;
         }
         // DWM bounds exclude the invisible border; SetWindowPos includes it.
@@ -1300,16 +1117,12 @@ fn position_with_layer(id: WindowId, cell: Rect, topmost: Option<bool>) -> bool 
         };
         SetWindowPos(
             id.handle(),
-            match topmost {
-                Some(true) => -1isize as Hwnd,
-                Some(false) => -2isize as Hwnd,
-                None => null_mut(),
-            },
+            null_mut(),
             target.left,
             target.top,
             target.width(),
             target.height(),
-            0x0010 | 0x0200 | 0x4000 | if topmost.is_none() { 0x0004 } else { 0 },
+            0x0010 | 0x0200 | 0x4000 | 0x0004, // NOACTIVATE | NOOWNERZORDER | ASYNC | NOZORDER
         ) != 0
     }
 }
@@ -3083,8 +2896,8 @@ pub fn run() -> Result<(), String> {
                     0x000a => state.begin_interaction(msg.lparam, &desktops),
                     0x000b => state.finish_interaction(msg.lparam, &desktops),
                     0x8001 => {
-                        state.lowering.forget(|id| id.hwnd == msg.lparam);
-                        state.floating.retain(|id, _| id.hwnd != msg.lparam);
+                        state.layers.forget(msg.lparam);
+                        state.floating.retain(|id| id.hwnd != msg.lparam);
                         state
                             .groups
                             .retain(|_, group| group.retain(|id| id.hwnd != msg.lparam));
@@ -3115,7 +2928,8 @@ pub fn run() -> Result<(), String> {
                     }
                     _ => {}
                 }
-                // Focus may change due to our own commands; it needs no new layout.
+                // Фокус меняет только слои, но не геометрию сетки.
+                state.layers_dirty = true;
                 if msg.wparam != 3 {
                     state.dirty = true;
                 }
@@ -3160,6 +2974,8 @@ pub fn run() -> Result<(), String> {
 mod access;
 #[path = "windows/distribution.rs"]
 mod distribution;
+#[path = "windows/layers.rs"]
+mod layers;
 #[path = "windows/shadow.rs"]
 mod shadow;
 use distribution::DistributionBroker;

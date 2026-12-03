@@ -52,7 +52,7 @@ fn native_access_snapshot_excludes_higher_integrity_from_grid() {
 
 #[test]
 #[ignore = "opt-in Z-order checks; only own off-screen tool windows are modified"]
-fn native_lowering_preserves_bounds_focus_order_and_topmost() {
+fn native_four_layers_and_original_flags_restore_without_focus_or_geometry_changes() {
     struct TestWindow(WindowId);
     impl Drop for TestWindow {
         fn drop(&mut self) {
@@ -88,46 +88,44 @@ fn native_lowering_preserves_bounds_focus_order_and_topmost() {
     let first = create(null_mut());
     let second = create(null_mut());
     let anchor = create(null_mut());
-    let all = z_order().unwrap();
-    let expected: Vec<_> = all
-        .iter()
-        .filter(|&&id| id == first.0 || id == second.0)
-        .copied()
-        .collect();
-    assert_eq!(expected.len(), 2);
+    let floating = create(null_mut());
+    assert!(set_topmost(floating.0, true));
+    let mut manager = layers::NativeLayers::default();
     let foreground = unsafe { GetForegroundWindow() };
-    for &id in &expected {
-        assert!(access::can_manage(id));
-        lower_window(id).unwrap();
+    let mut anchor_bounds = Rect::default();
+    unsafe { GetWindowRect(anchor.0.handle(), &mut anchor_bounds) };
+    for selected in [first.0, second.0, floating.0, anchor.0, first.0] {
+        let plan = crate::model::LayerPlan::new(
+            &[anchor.0],
+            &[floating.0],
+            &[first.0, second.0],
+            Some(selected),
+        );
+        let report = manager.apply(&plan, |id| id.pid == first.0.pid && id.live());
+        assert_eq!(report.failed, 0, "{report:?}");
+        assert!(report.verified, "{report:?}");
+        assert!(plan.order_matches(&layers::z_order().unwrap()));
+        assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+        let mut bounds = Rect::default();
+        unsafe { GetWindowRect(anchor.0.handle(), &mut bounds) };
+        assert_eq!(bounds, anchor_bounds);
+        assert_eq!(unsafe { window_style(anchor.0.handle(), -20) } & 8, 0);
     }
-    let after = z_order().unwrap();
-    let rank = |id| after.iter().position(|&other| other == id).unwrap();
-    assert!(rank(anchor.0) < rank(first.0) && rank(anchor.0) < rank(second.0));
-    assert!(rank(expected[0]) < rank(expected[1]));
-    assert_eq!(unsafe { GetForegroundWindow() }, foreground);
-    assert!(set_topmost(first.0, true));
-    assert!(lower_window(first.0).is_err());
-    assert_ne!(unsafe { window_style(first.0.handle(), -20) } & 8, 0);
-    assert!(set_topmost(first.0, false));
     let owned = create(first.0.handle());
-    assert!(lower_window(first.0).is_err());
-    assert!(lower_window(owned.0).is_err());
-    // Скрытый служебный popup не должен блокировать обычное окно приложения.
+    let plan = crate::model::LayerPlan::new(
+        &[anchor.0],
+        &[floating.0],
+        &[first.0, second.0],
+        Some(second.0),
+    );
+    assert!(!manager.apply(&plan, |_| true).verified);
     unsafe { ShowWindow(owned.0.handle(), 0) };
-    lower_window(first.0).unwrap();
-    assert_eq!(unsafe { IsWindowVisible(owned.0.handle()) }, 0);
     assert!(set_topmost(owned.0, true));
-    assert!(lower_window(first.0).is_err());
-    assert_eq!(unsafe { IsWindowVisible(owned.0.handle()) }, 0);
-    assert_ne!(unsafe { window_style(owned.0.handle(), -20) } & 8, 0);
-    assert!(set_topmost(owned.0, false));
     let nested = create(owned.0.handle());
     unsafe { ShowWindow(nested.0.handle(), 0) };
     assert!(set_topmost(nested.0, true));
-    assert!(lower_window(first.0).is_err());
-    assert_ne!(unsafe { window_style(nested.0.handle(), -20) } & 8, 0);
-    assert!(set_topmost(nested.0, false));
-    lower_window(first.0).unwrap();
+    assert!(manager.apply(&plan, |_| true).verified);
+    assert_eq!(unsafe { IsWindowVisible(owned.0.handle()) }, 0);
     // PseudoConsoleWindow у Windows Terminal видим по флагу, но имеет нулевой размер.
     let zero = unsafe {
         CreateWindowExW(
@@ -151,11 +149,17 @@ fn native_lowering_preserves_bounds_focus_order_and_topmost() {
         pid: first.0.pid,
     });
     assert_ne!(unsafe { IsWindowVisible(zero) }, 0);
-    lower_window(first.0).unwrap();
-    assert!(lower_window(WindowId { pid: 0, ..second.0 }).is_err());
+    assert!(manager.apply(&plan, |_| true).verified);
+    assert!(manager.remember(WindowId { pid: 0, ..second.0 }).is_err());
+    manager.restore();
+    assert_ne!(unsafe { window_style(floating.0.handle(), -20) } & 8, 0);
+    assert_ne!(unsafe { window_style(owned.0.handle(), -20) } & 8, 0);
+    assert_ne!(unsafe { window_style(nested.0.handle(), -20) } & 8, 0);
+    assert_eq!(unsafe { window_style(first.0.handle(), -20) } & 8, 0);
+    assert_eq!(unsafe { window_style(second.0.handle(), -20) } & 8, 0);
     let stale = second.0;
     drop(second);
-    assert!(lower_window(stale).is_err());
+    assert!(manager.remember(stale).is_err());
     assert_eq!(unsafe { GetForegroundWindow() }, foreground);
 }
 
@@ -617,7 +621,8 @@ fn native_panel_palettes() {
         for original_topmost in [false, true] {
             assert!(set_topmost(id, original_topmost));
             let mut state = State::new();
-            state.floating.insert(id, original_topmost);
+            state.layers.remember(id).unwrap();
+            state.floating.insert(id);
             assert!(set_topmost(id, true));
             assert_ne!(window_style(panel.hwnd, -20) & 8, 0);
             drop(state);

@@ -34,67 +34,119 @@ pub enum Direction {
     Right,
 }
 
-/// Однократные попытки опустить плиточные окна; порядок и фокус не являются контекстом.
-#[derive(Debug)]
-pub struct LoweringPolicy<C, W> {
-    context: Option<C>,
-    elevated: Vec<W>,
-    attempted: Vec<W>,
+/// Логические слои не зависят от геометрии, HWND и фактического Z-порядка.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerPlan<W> {
+    pub foreground: Option<W>,
+    pub active: Option<W>,
+    pub elevated: Vec<W>,
+    pub floating: Vec<W>,
+    pub tiled: Vec<W>,
 }
 
-impl<C, W> Default for LoweringPolicy<C, W> {
-    fn default() -> Self {
+impl<W: Ord + Copy> LayerPlan<W> {
+    pub fn new(elevated: &[W], floating: &[W], tiled: &[W], foreground: Option<W>) -> Self {
+        fn unique<W: Ord + Copy>(items: &[W]) -> Vec<W> {
+            let mut items = items.to_vec();
+            items.sort();
+            items.dedup();
+            items
+        }
+        let elevated = unique(elevated);
+        let mut floating = unique(floating);
+        floating.retain(|id| !elevated.contains(id));
+        let mut tiled = unique(tiled);
+        tiled.retain(|id| !elevated.contains(id) && !floating.contains(id));
+        let active = foreground.filter(|id| floating.contains(id) || tiled.contains(id));
+        floating.retain(|id| Some(*id) != active);
+        tiled.retain(|id| Some(*id) != active);
         Self {
-            context: None,
-            elevated: Vec::new(),
-            attempted: Vec::new(),
+            foreground,
+            active,
+            elevated,
+            floating,
+            tiled,
         }
     }
-}
 
-impl<C: Eq, W: Eq + Copy> LoweringPolicy<C, W> {
-    pub fn reset(&mut self) {
-        *self = Self::default();
-    }
-
-    pub fn forget(&mut self, mut removed: impl FnMut(&W) -> bool) {
-        self.elevated.retain(|id| !removed(id));
-        self.attempted.retain(|id| !removed(id));
-    }
-
-    pub fn observe_except(
-        &mut self,
-        context: C,
-        elevated: &[W],
-        tiled: &[W],
-        foreground: Option<W>,
-    ) -> Vec<W> {
-        self.observe(context, elevated, tiled)
-            .into_iter()
-            .filter(|id| Some(*id) != foreground)
+    pub fn lower_order(&self, z_order: &[W]) -> Vec<W> {
+        z_order
+            .iter()
+            .filter(|id| self.floating.contains(id))
+            .chain(z_order.iter().filter(|id| self.tiled.contains(id)))
+            .copied()
             .collect()
     }
 
-    pub fn observe(&mut self, context: C, elevated: &[W], tiled: &[W]) -> Vec<W> {
-        if self.context.as_ref() != Some(&context)
-            || elevated.iter().any(|id| !self.elevated.contains(id))
+    pub fn order_matches(&self, z_order: &[W]) -> bool {
+        let groups: [&[W]; 4] = [
+            self.active.as_slice(),
+            &self.elevated,
+            &self.floating,
+            &self.tiled,
+        ];
+        for (index, group) in groups.iter().enumerate() {
+            for id in *group {
+                let Some(rank) = z_order.iter().position(|other| other == id) else {
+                    return false;
+                };
+                for lower in &groups[index + 1..] {
+                    if lower.iter().any(|id| {
+                        z_order
+                            .iter()
+                            .position(|other| other == id)
+                            .is_none_or(|other| other <= rank)
+                    }) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+#[derive(Debug)]
+pub struct LayerPolicy<C, W> {
+    attempted: Option<(C, LayerPlan<W>)>,
+}
+
+impl<C, W> Default for LayerPolicy<C, W> {
+    fn default() -> Self {
+        Self { attempted: None }
+    }
+}
+
+impl<C: Eq, W: Eq> LayerPolicy<C, W> {
+    pub fn reset(&mut self) {
+        self.attempted = None;
+    }
+
+    pub fn forget(&mut self, mut removed: impl FnMut(&W) -> bool) {
+        let changed = self.attempted.as_ref().is_some_and(|(_, plan)| {
+            plan.foreground.as_ref().is_some_and(&mut removed)
+                || plan
+                    .elevated
+                    .iter()
+                    .chain(&plan.floating)
+                    .chain(&plan.tiled)
+                    .any(&mut removed)
+        });
+        if changed {
+            self.reset();
+        }
+    }
+
+    pub fn observe(&mut self, context: C, plan: LayerPlan<W>) -> bool {
+        if self
+            .attempted
+            .as_ref()
+            .is_some_and(|(old, last)| old == &context && last == &plan)
         {
-            self.attempted.clear();
+            return false;
         }
-        self.context = Some(context);
-        self.elevated = elevated.to_vec();
-        self.attempted.retain(|id| tiled.contains(id));
-        if elevated.is_empty() {
-            self.attempted.clear();
-            return Vec::new();
-        }
-        let selected: Vec<_> = tiled
-            .iter()
-            .copied()
-            .filter(|id| !self.attempted.contains(id))
-            .collect();
-        self.attempted.extend(&selected);
-        selected
+        self.attempted = Some((context, plan));
+        true
     }
 }
 
@@ -653,80 +705,82 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lowering_never_selects_foreground_or_defers_it_until_focus_changes() {
-        let mut policy = LoweringPolicy::default();
-        assert_eq!(
-            policy.observe_except(1, &[90], &[10, 20], Some(10)),
-            vec![20]
-        );
-        assert!(policy
-            .observe_except(1, &[90], &[10, 20], Some(20))
-            .is_empty());
-        assert_eq!(
-            policy.observe_except(1, &[90, 91], &[10, 20], Some(20)),
-            vec![10]
-        );
+    fn layers_return_previous_active_to_its_group_on_each_focus_change() {
+        let a = LayerPlan::new(&[90], &[30], &[10, 20], Some(10));
+        assert_eq!(a.active, Some(10));
+        assert_eq!(a.lower_order(&[10, 20, 90, 30]), vec![30, 20]);
+        let b = LayerPlan::new(&[90], &[30], &[10, 20], Some(20));
+        assert_eq!(b.active, Some(20));
+        assert_eq!(b.lower_order(&[20, 10, 90, 30]), vec![30, 10]);
+        assert!(b.order_matches(&[20, 90, 30, 10]));
+        assert!(!b.order_matches(&[20, 10, 90, 30]));
     }
 
     #[test]
-    fn lowering_is_once_per_window_not_once_per_focus_order_or_resize() {
-        let mut policy = LoweringPolicy::default();
-        assert!(policy.observe(1, &[], &[10, 20]).is_empty());
-        assert_eq!(policy.observe(1, &[99], &[10, 20]), vec![10, 20]);
-        assert!(policy.observe(1, &[99], &[20, 10]).is_empty());
-        assert!(policy.observe(1, &[99], &[10, 20]).is_empty());
-        assert_eq!(policy.observe(1, &[99], &[10, 20, 30]), vec![30]);
-        assert!(policy.observe(1, &[99], &[30, 20, 10]).is_empty());
+    fn active_floating_is_an_exception_but_returns_to_middle_on_focus_loss() {
+        let floating = LayerPlan::new(&[90], &[30], &[10], Some(30));
+        assert!(floating.floating.is_empty());
+        assert!(floating.order_matches(&[30, 90, 10]));
+        let elevated = LayerPlan::new(&[90], &[30], &[10], Some(90));
+        assert_eq!(elevated.active, None);
+        assert!(elevated.order_matches(&[90, 30, 10]));
+        assert!(!elevated.order_matches(&[30, 90, 10]));
     }
 
     #[test]
-    fn lowering_restarts_for_new_protected_window_but_not_its_removal() {
-        let mut policy = LoweringPolicy::default();
-        assert_eq!(policy.observe(1, &[90], &[10]), vec![10]);
-        assert_eq!(policy.observe(1, &[90, 91], &[10]), vec![10]);
-        assert!(policy.observe(1, &[91], &[10]).is_empty());
-        assert!(policy.observe(1, &[], &[10]).is_empty());
-        assert_eq!(policy.observe(1, &[91], &[10]), vec![10]);
+    fn layers_work_without_elevated_windows_and_preserve_order_inside_groups() {
+        let plan = LayerPlan::new(&[], &[30, 40], &[10, 20], None);
+        assert_eq!(plan.lower_order(&[20, 40, 10, 30]), vec![40, 30, 20, 10]);
+        assert!(plan.order_matches(&[40, 30, 20, 10]));
+        assert!(LayerPlan::<u32>::new(&[], &[], &[], None).order_matches(&[]));
     }
 
     #[test]
-    fn lowering_resets_for_desktop_resume_and_returning_tiled_window() {
-        let mut policy = LoweringPolicy::default();
-        assert_eq!(policy.observe(1, &[90], &[10, 20]), vec![10, 20]);
-        assert_eq!(policy.observe(2, &[90], &[10]), vec![10]);
-        assert_eq!(policy.observe(1, &[90], &[10]), vec![10]);
+    fn layer_attempts_change_for_focus_desktop_pause_and_membership_not_feedback() {
+        let plan = LayerPlan::new(&[90], &[30], &[10, 20], Some(10));
+        let mut policy = LayerPolicy::default();
+        assert!(policy.observe(1, plan.clone()));
+        assert!(!policy.observe(1, plan.clone()));
+        assert!(policy.observe(2, plan.clone()));
         policy.reset();
-        assert_eq!(policy.observe(1, &[90], &[10]), vec![10]);
-        assert!(policy.observe(1, &[90], &[]).is_empty());
-        assert_eq!(policy.observe(1, &[90], &[10]), vec![10]);
+        assert!(policy.observe(2, plan.clone()));
+        assert!(policy.observe(2, LayerPlan::new(&[90], &[30], &[10, 20], Some(20))));
+        assert!(policy.observe(2, LayerPlan::new(&[90], &[30], &[10, 20, 50], Some(20))));
+        assert!(!policy.observe(2, LayerPlan::new(&[90], &[30], &[10, 20, 50], Some(20))));
+        let plan = LayerPlan::new(&[90], &[30], &[10, 20, 50], Some(20));
+        policy.forget(|id| *id == 999);
+        assert!(!policy.observe(2, plan.clone()));
+        policy.forget(|id| *id == 20);
+        assert!(policy.observe(2, plan));
     }
 
     #[test]
-    fn lowering_forgets_destroyed_id_and_marks_failed_attempts_once() {
-        let mut policy = LoweringPolicy::default();
-        assert_eq!(policy.observe(1, &[90], &[10, 20]), vec![10, 20]);
-        // Отказ нативной операции не сбрасывает попытку.
-        assert!(policy.observe(1, &[90], &[10, 20]).is_empty());
-        policy.forget(|id| *id == 10);
-        assert_eq!(policy.observe(1, &[90], &[10, 20]), vec![10]);
-        policy.forget(|id| *id == 90);
-        assert_eq!(policy.observe(1, &[90], &[10, 20]), vec![10, 20]);
+    fn elevated_ids_are_never_operation_targets_even_with_overlapping_inputs() {
+        let plan = LayerPlan::new(&[90], &[90, 30, 30], &[90, 30, 10, 10], Some(90));
+        assert_eq!(plan.active, None);
+        assert_eq!(plan.lower_order(&[10, 90, 30]), vec![30, 10]);
+        assert!(!plan.order_matches(&[90, 30]));
     }
 
     #[test]
-    fn lowering_identity_includes_pid_and_protected_order_does_not_matter() {
-        let mut policy = LoweringPolicy::default();
-        assert_eq!(
-            policy.observe(1, &[(90, 1), (91, 1)], &[(10, 1)]),
-            vec![(10, 1)]
-        );
-        assert!(policy
-            .observe(1, &[(91, 1), (90, 1)], &[(10, 1)])
-            .is_empty());
-        assert_eq!(
-            policy.observe(1, &[(90, 1), (91, 1)], &[(10, 2)]),
-            vec![(10, 2)]
-        );
+    fn layer_signature_is_canonical_and_includes_pid_and_unmanaged_foreground() {
+        let mut policy = LayerPolicy::default();
+        assert!(policy.observe(
+            1,
+            LayerPlan::new(&[(90, 1), (91, 1)], &[], &[(10, 1)], None)
+        ));
+        assert!(!policy.observe(
+            1,
+            LayerPlan::new(&[(91, 1), (90, 1)], &[], &[(10, 1)], None)
+        ));
+        assert!(policy.observe(
+            1,
+            LayerPlan::new(&[(90, 1), (91, 1)], &[], &[(10, 2)], None)
+        ));
+        assert!(policy.observe(
+            1,
+            LayerPlan::new(&[(90, 1), (91, 1)], &[], &[(10, 2)], Some((50, 1)))
+        ));
     }
 
     #[test]
