@@ -112,6 +112,46 @@ fn native_lowering_preserves_bounds_focus_order_and_topmost() {
     let owned = create(first.0.handle());
     assert!(lower_window(first.0).is_err());
     assert!(lower_window(owned.0).is_err());
+    // Скрытый служебный popup не должен блокировать обычное окно приложения.
+    unsafe { ShowWindow(owned.0.handle(), 0) };
+    lower_window(first.0).unwrap();
+    assert_eq!(unsafe { IsWindowVisible(owned.0.handle()) }, 0);
+    assert!(set_topmost(owned.0, true));
+    assert!(lower_window(first.0).is_err());
+    assert_eq!(unsafe { IsWindowVisible(owned.0.handle()) }, 0);
+    assert_ne!(unsafe { window_style(owned.0.handle(), -20) } & 8, 0);
+    assert!(set_topmost(owned.0, false));
+    let nested = create(owned.0.handle());
+    unsafe { ShowWindow(nested.0.handle(), 0) };
+    assert!(set_topmost(nested.0, true));
+    assert!(lower_window(first.0).is_err());
+    assert_ne!(unsafe { window_style(nested.0.handle(), -20) } & 8, 0);
+    assert!(set_topmost(nested.0, false));
+    lower_window(first.0).unwrap();
+    // PseudoConsoleWindow у Windows Terminal видим по флагу, но имеет нулевой размер.
+    let zero = unsafe {
+        CreateWindowExW(
+            0x08000080,
+            wide("STATIC").as_ptr(),
+            wide("Organazio zero-size service window").as_ptr(),
+            0x90000000, // VISIBLE | POPUP
+            -30000,
+            -30000,
+            0,
+            0,
+            first.0.handle(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null_mut(),
+        )
+    };
+    assert!(!zero.is_null());
+    let _zero = TestWindow(WindowId {
+        hwnd: zero as isize,
+        pid: first.0.pid,
+    });
+    assert_ne!(unsafe { IsWindowVisible(zero) }, 0);
+    lower_window(first.0).unwrap();
     assert!(lower_window(WindowId { pid: 0, ..second.0 }).is_err());
     let stale = second.0;
     drop(second);

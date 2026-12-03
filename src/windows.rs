@@ -604,15 +604,41 @@ fn lower_window(id: WindowId) -> Result<(), String> {
     let order = z_order().ok_or("не удалось прочитать порядок окон")?;
     // SAFETY: проверки не изменяют окна; связанные окна исключаются целиком.
     unsafe {
+        let mut family = vec![id];
+        loop {
+            let count = family.len();
+            for &other in &order {
+                if !family.contains(&other)
+                    && family
+                        .iter()
+                        .any(|owner| GetWindow(other.handle(), 4) == owner.handle())
+                {
+                    family.push(other);
+                }
+            }
+            if family.len() == count {
+                break;
+            }
+        }
+        let linked_surface = family.iter().skip(1).any(|other| {
+            // HWND_BOTTOM может снять topmost даже со скрытого owned-окна.
+            if window_style(other.handle(), -20) & 8 != 0 {
+                return true;
+            }
+            if IsWindowVisible(other.handle()) == 0 {
+                return false;
+            }
+            let mut bounds = Rect::default();
+            GetWindowRect(other.handle(), &mut bounds) == 0
+                || (bounds.width() > 0 && bounds.height() > 0)
+        });
         if !id.live()
             || IsWindowVisible(id.handle()) == 0
             || IsIconic(id.handle()) != 0
             || IsZoomed(id.handle()) != 0
             || window_style(id.handle(), -20) & 8 != 0
             || !tile_style(id.handle())
-            || order
-                .iter()
-                .any(|other| GetWindow(other.handle(), 4) == id.handle())
+            || linked_surface
         {
             return Err("слой, состояние или связанные окна не допускают опускание".into());
         }
