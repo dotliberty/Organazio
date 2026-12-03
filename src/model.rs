@@ -161,6 +161,53 @@ pub struct GridLayout {
     rows: Vec<u32>,
     columns: Vec<Vec<u32>>,
     strip: Option<Box<StripLayout>>,
+    horizontal_seams: Vec<HorizontalSeam>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HorizontalSeam {
+    upper: usize,
+    lower: usize,
+    weights: [u32; 2],
+}
+
+/// Only the moved internal edge can acquire a local vertical neighbor.
+fn column_pair(
+    cells: &[Rect],
+    index: usize,
+    before: Rect,
+    after: Rect,
+    gap: i32,
+) -> Option<(usize, usize, i64)> {
+    let active = *cells.get(index)?;
+    if (i64::from(after.height()) - i64::from(before.height())).abs() <= 1 {
+        return None;
+    }
+    let top = i64::from(after.top) - i64::from(before.top);
+    let bottom = i64::from(after.bottom) - i64::from(before.bottom);
+    let upwards = top.abs() > bottom.abs();
+    cells.iter().enumerate().find_map(|(other, cell)| {
+        let tolerance = 12.max(active.width().min(cell.width()) / 20) as i64;
+        if other == index
+            || (i64::from(active.left) - i64::from(cell.left)).abs() > tolerance
+            || (i64::from(active.right) - i64::from(cell.right)).abs() > tolerance
+        {
+            return None;
+        }
+        let distance = if upwards {
+            i64::from(active.top) - i64::from(cell.bottom)
+        } else {
+            i64::from(cell.top) - i64::from(active.bottom)
+        };
+        if (distance - 2 * i64::from(gap.max(0))).abs() > 2 {
+            return None;
+        }
+        Some(if upwards {
+            (other, index, top)
+        } else {
+            (index, other, bottom)
+        })
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -245,6 +292,7 @@ impl GridLayout {
                 .map(|row| vec![1; cols.min(count - row * cols)])
                 .collect(),
             strip: None,
+            horizontal_seams: Vec::new(),
         }
     }
 
@@ -289,15 +337,18 @@ impl GridLayout {
                 rows: vec![1; count - 1],
                 columns: vec![vec![1]; count - 1],
                 strip: None,
+                horizontal_seams: Vec::new(),
             }
         } else {
             Self {
                 rows: vec![1],
                 columns: vec![vec![1; count - 1]],
                 strip: None,
+                horizontal_seams: Vec::new(),
             }
         };
         let mut next = self.clone();
+        next.horizontal_seams.clear();
         next.strip = Some(Box::new(StripLayout {
             index,
             side,
@@ -330,6 +381,7 @@ impl GridLayout {
         }
         let cells = self.cells(area, gap);
         cells.get(index)?;
+        let local_horizontal = column_pair(&cells, index, before, after, gap).is_some();
         let mut best: Option<(i64, Direction)> = None;
         let mut consider = |excess: i64, size: i64, side| {
             if excess > 0 && size > 0 {
@@ -344,7 +396,8 @@ impl GridLayout {
                 continue;
             }
             let (cx, cy) = cell.center();
-            if i64::from(after.height()) > i64::from(before.height()) + 1
+            if !local_horizontal
+                && i64::from(after.height()) > i64::from(before.height()) + 1
                 && i64::from(before.width()) < i64::from(area.width()) - 2 * i64::from(gap.max(0))
                 && cell.left < before.right
                 && cell.right > before.left
@@ -434,7 +487,8 @@ impl GridLayout {
             return Vec::new();
         };
         let y = partitions(area.height(), &self.rows);
-        self.columns
+        let mut cells: Vec<Rect> = self
+            .columns
             .iter()
             .enumerate()
             .flat_map(|(row, weights)| {
@@ -448,7 +502,149 @@ impl GridLayout {
                     })
                     .collect::<Vec<_>>()
             })
-            .collect()
+            .collect();
+        for seam in &self.horizontal_seams {
+            let y = partitions(area.height(), &seam.weights);
+            if y.len() != 3 || seam.upper >= cells.len() || seam.lower >= cells.len() {
+                return Vec::new();
+            }
+            cells[seam.upper].bottom = area.top + y[1] - gap;
+            cells[seam.lower].top = area.top + y[1] + gap;
+        }
+        if cells
+            .iter()
+            .any(|cell| cell.width() <= 0 || cell.height() <= 0)
+        {
+            return Vec::new();
+        }
+        cells
+    }
+
+    fn slot(&self, index: usize) -> Option<(usize, usize)> {
+        let mut remaining = index;
+        self.columns.iter().enumerate().find_map(|(row, columns)| {
+            if remaining < columns.len() {
+                Some((row, remaining))
+            } else {
+                remaining -= columns.len();
+                None
+            }
+        })
+    }
+
+    /// Linked left/right edges stay shared, including after a later width resize.
+    fn align_columns(&mut self, width: i32, gap: i32, preferred: Option<usize>) -> bool {
+        if self.horizontal_seams.is_empty() {
+            return true;
+        }
+        let mut offsets = Vec::new();
+        let mut positions = Vec::new();
+        let mut rows = Vec::new();
+        for (row, weights) in self.columns.iter().enumerate() {
+            offsets.push(positions.len());
+            let bounds = partitions(width, weights);
+            rows.extend(std::iter::repeat_n(row, bounds.len()));
+            positions.extend(bounds);
+        }
+        let mut roots: Vec<usize> = (0..positions.len()).collect();
+        fn root(roots: &[usize], mut node: usize) -> usize {
+            while roots[node] != node {
+                node = roots[node];
+            }
+            node
+        }
+        for seam in &self.horizontal_seams {
+            let Some((upper_row, upper_col)) = self.slot(seam.upper) else {
+                return false;
+            };
+            let Some((lower_row, lower_col)) = self.slot(seam.lower) else {
+                return false;
+            };
+            for edge in [0, 1] {
+                let a = root(&roots, offsets[upper_row] + upper_col + edge);
+                let b = root(&roots, offsets[lower_row] + lower_col + edge);
+                roots[b] = a;
+            }
+        }
+        let mut sums = vec![(0i64, 0i64); positions.len()];
+        let mut priorities = vec![None; positions.len()];
+        for (node, &position) in positions.iter().enumerate() {
+            let component = root(&roots, node);
+            sums[component].0 += i64::from(position);
+            sums[component].1 += 1;
+            if preferred == Some(rows[node]) {
+                priorities[component] = Some(position);
+            }
+            if position == 0 || position == width {
+                priorities[component] = Some(position);
+            }
+        }
+        for (node, position) in positions.iter_mut().enumerate() {
+            let component = root(&roots, node);
+            *position =
+                priorities[component].unwrap_or((sums[component].0 / sums[component].1) as i32);
+        }
+        let mut columns = Vec::new();
+        for (row, weights) in self.columns.iter().enumerate() {
+            let bounds = &positions[offsets[row]..offsets[row] + weights.len() + 1];
+            let minimum = (64 + 2 * gap).min(width / weights.len() as i32);
+            if bounds
+                .windows(2)
+                .any(|p| p[1] - p[0] < minimum || p[1] - p[0] <= 2 * gap)
+            {
+                return false;
+            }
+            columns.push(bounds.windows(2).map(|p| (p[1] - p[0]) as u32).collect());
+        }
+        self.columns = columns;
+        true
+    }
+
+    fn resize_column_pair(
+        &mut self,
+        area: Rect,
+        cells: &[Rect],
+        pair: (usize, usize, i64),
+        gap: i32,
+        preferred: Option<usize>,
+    ) -> bool {
+        let (upper, lower, delta) = pair;
+        let start = cells[upper].top - gap;
+        let end = cells[lower].bottom + gap;
+        let minimum = (64i64 + 2 * i64::from(gap)).min(i64::from(end - start) / 2);
+        if minimum <= 2 * i64::from(gap) {
+            return false;
+        }
+        let old = i64::from(cells[upper].bottom) + i64::from(gap);
+        let y = (old + delta).clamp(i64::from(start) + minimum, i64::from(end) - minimum);
+        if y == old {
+            return false;
+        }
+        let previous = self.clone();
+        let weights = [
+            (y - i64::from(area.top)) as u32,
+            (i64::from(area.bottom) - y) as u32,
+        ];
+        if let Some(seam) = self
+            .horizontal_seams
+            .iter_mut()
+            .find(|seam| seam.upper == upper && seam.lower == lower)
+        {
+            seam.weights = weights;
+        } else {
+            self.horizontal_seams.push(HorizontalSeam {
+                upper,
+                lower,
+                weights,
+            });
+        }
+        if !self.align_columns(area.width(), gap, preferred)
+            || self.cells(area, gap).len() != cells.len()
+        {
+            *self = previous;
+            return false;
+        }
+        true
     }
 
     /// Adopt internal seams only; translation and external edges change nothing.
@@ -510,15 +706,9 @@ impl GridLayout {
         let Some(gap) = self.gap(area, gap) else {
             return false;
         };
-        let mut remaining = index;
-        let Some(row) = self.columns.iter().position(|columns| {
-            if remaining < columns.len() {
-                true
-            } else {
-                remaining -= columns.len();
-                false
-            }
-        }) else {
+        let cells = self.cells(area, gap);
+        let pair = column_pair(&cells, index, before, after, gap);
+        let Some((row, remaining)) = self.slot(index) else {
             return false;
         };
         let mut changed = false;
@@ -530,9 +720,20 @@ impl GridLayout {
             } else {
                 (remaining + 1, right)
             };
-            changed |= move_seam(&mut self.columns[row], area.width(), seam, delta, gap);
+            let previous = self.columns.clone();
+            if move_seam(&mut self.columns[row], area.width(), seam, delta, gap) {
+                if self.align_columns(area.width(), gap, Some(row)) {
+                    changed = true;
+                } else {
+                    self.columns = previous;
+                }
+            }
         }
         if (i64::from(after.height()) - i64::from(before.height())).abs() > 1 {
+            if let Some(pair) = pair {
+                let preferred = changed.then_some(row);
+                return self.resize_column_pair(area, &cells, pair, gap, preferred) || changed;
+            }
             let top = i64::from(after.top) - i64::from(before.top);
             let bottom = i64::from(after.bottom) - i64::from(before.bottom);
             let (seam, delta) = if top.abs() > bottom.abs() {
@@ -540,7 +741,20 @@ impl GridLayout {
             } else {
                 (row + 1, bottom)
             };
-            changed |= move_seam(&mut self.rows, area.height(), seam, delta, gap);
+            let previous = self.rows.clone();
+            if move_seam(&mut self.rows, area.height(), seam, delta, gap) {
+                let next = self.cells(area, gap);
+                if next.len() == cells.len()
+                    && next
+                        .iter()
+                        .zip(&cells)
+                        .all(|(a, b)| a.height() >= b.height().min(64))
+                {
+                    changed = true;
+                } else {
+                    self.rows = previous;
+                }
+            }
         }
         changed
     }
@@ -927,7 +1141,18 @@ mod tests {
             right: 1200,
             bottom: 800,
         };
-        let layout = GridLayout::new(4);
+        let mut layout = GridLayout::new(4);
+        let lower = layout.cells(area, 6)[2];
+        layout.resize(
+            area,
+            2,
+            lower,
+            Rect {
+                right: lower.right + 150,
+                ..lower
+            },
+            6,
+        );
         let cells = layout.cells(area, 6);
         for (index, after, expected) in [
             (
@@ -1080,6 +1305,19 @@ mod tests {
             bottom: cells[0].bottom + 50,
             ..cells[0]
         };
+        assert_eq!(
+            layout.promotion_direction(
+                area,
+                0,
+                cells[0],
+                Rect {
+                    bottom: 700,
+                    ..cells[0]
+                },
+                6
+            ),
+            None
+        );
         assert!(layout.resize(area, 0, cells[0], taller, 6));
         let next = layout.cells(area, 6);
         assert_eq!(next[0], taller);
@@ -1096,7 +1334,18 @@ mod tests {
             right: 1200,
             bottom: 800,
         };
-        let layout = GridLayout::new(4);
+        let mut layout = GridLayout::new(4);
+        let lower = layout.cells(area, 6)[2];
+        layout.resize(
+            area,
+            2,
+            lower,
+            Rect {
+                right: lower.right + 150,
+                ..lower
+            },
+            6,
+        );
         let before = layout.cells(area, 6)[0];
         assert_eq!(
             layout.promotion_direction(
@@ -1226,6 +1475,244 @@ mod tests {
     };
 
     #[test]
+    fn column_horizontal_seam_moves_from_either_window_without_touching_other_column() {
+        for index in 0..4 {
+            let mut layout = GridLayout::new(4);
+            let before = layout.cells(AREA, 8);
+            let after = if index < 2 {
+                Rect {
+                    bottom: before[index].bottom + 350,
+                    ..before[index]
+                }
+            } else {
+                Rect {
+                    top: before[index].top - 350,
+                    ..before[index]
+                }
+            };
+            assert_eq!(
+                layout.promotion_direction(AREA, index, before[index], after, 8),
+                None
+            );
+            assert!(layout.resize(AREA, index, before[index], after, 8));
+            let next = layout.cells(AREA, 8);
+            assert_eq!(next[index], after);
+            for other in 0..4 {
+                if other % 2 != index % 2 {
+                    assert_eq!(next[other], before[other]);
+                }
+            }
+            assert_eq!(next[index % 2 + 2].top - next[index % 2].bottom, 16);
+        }
+    }
+
+    #[test]
+    fn approximately_aligned_columns_snap_edges_without_overlap_and_remain_linked() {
+        let mut layout = GridLayout::new(4);
+        let lower = layout.cells(AREA, 8)[2];
+        assert!(layout.resize(
+            AREA,
+            2,
+            lower,
+            Rect {
+                right: lower.right + 30,
+                ..lower
+            },
+            8
+        ));
+        let before = layout.cells(AREA, 8);
+        let after = Rect {
+            bottom: before[0].bottom + 200,
+            ..before[0]
+        };
+        assert_eq!(
+            layout.promotion_direction(AREA, 0, before[0], after, 8),
+            None
+        );
+        assert!(layout.resize(AREA, 0, before[0], after, 8));
+        let next = layout.cells(AREA, 8);
+        assert_eq!(next[0].right, before[0].right + 15);
+        assert_eq!(next[2].right, next[0].right);
+        assert_eq!(next[1].left, next[3].left);
+        assert_eq!(next[1].top, before[1].top);
+        assert_eq!(next[3].top, before[3].top);
+        let wider = Rect {
+            right: next[0].right + 120,
+            ..next[0]
+        };
+        assert!(layout.resize(AREA, 0, next[0], wider, 8));
+        let last = layout.cells(AREA, 8);
+        assert_eq!(last[0], wider);
+        assert_eq!(last[2].right, wider.right);
+        assert_eq!(last[1].left - last[0].right, 16);
+        assert_eq!(last[3].left - last[2].right, 16);
+    }
+
+    #[test]
+    fn column_pair_requires_both_edges_adjacency_and_a_real_height_resize() {
+        let active = Rect {
+            left: 10,
+            right: 410,
+            top: 10,
+            bottom: 300,
+        };
+        let after = Rect {
+            bottom: 390,
+            ..active
+        };
+        let neighbor = Rect {
+            top: 312,
+            bottom: 600,
+            ..active
+        };
+        assert_eq!(
+            column_pair(&[active, neighbor], 0, active, after, 6),
+            Some((0, 1, 90))
+        );
+        for shifted in [
+            Rect {
+                left: 450,
+                right: 850,
+                ..neighbor
+            },
+            Rect {
+                left: 40,
+                right: 440,
+                ..neighbor
+            },
+            Rect {
+                top: 400,
+                ..neighbor
+            },
+        ] {
+            assert_eq!(column_pair(&[active, shifted], 0, active, after, 6), None);
+        }
+        let moved = Rect {
+            top: active.top + 10,
+            bottom: active.bottom + 10,
+            ..active
+        };
+        assert_eq!(column_pair(&[active, neighbor], 0, active, moved, 6), None);
+        assert_eq!(
+            column_pair(
+                &[active, neighbor],
+                0,
+                active,
+                Rect { top: -50, ..active },
+                6
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn three_window_column_keeps_two_independent_seams_and_scales_proportions() {
+        let mut layout = GridLayout::new(9);
+        let before = layout.cells(AREA, 8);
+        assert!(layout.resize(
+            AREA,
+            0,
+            before[0],
+            Rect {
+                bottom: before[0].bottom + 50,
+                ..before[0]
+            },
+            8
+        ));
+        let cells = layout.cells(AREA, 8);
+        assert!(layout.resize(
+            AREA,
+            3,
+            cells[3],
+            Rect {
+                bottom: cells[3].bottom + 80,
+                ..cells[3]
+            },
+            8
+        ));
+        let next = layout.cells(AREA, 8);
+        assert_eq!(next[0], cells[0]);
+        assert_eq!(next[3].top, cells[3].top);
+        assert_eq!(next[6].top, before[6].top + 80);
+        for i in [1, 2, 4, 5, 7, 8] {
+            assert_eq!(next[i], before[i]);
+        }
+        let doubled = Rect {
+            left: AREA.left * 2,
+            bottom: AREA.bottom * 2,
+            ..AREA
+        };
+        let scaled = layout.cells(doubled, 8);
+        assert_eq!(scaled[0].bottom + 8, (next[0].bottom + 8) * 2);
+        assert_eq!(scaled[6].top - 8, (next[6].top - 8) * 2);
+        assert!(layout.resize(
+            AREA,
+            3,
+            next[3],
+            Rect {
+                top: -100_000,
+                ..next[3]
+            },
+            8
+        ));
+        let limited = layout.cells(AREA, 8);
+        assert_eq!(limited[0].height(), 64);
+        assert_eq!(limited[3].bottom, next[3].bottom);
+    }
+
+    #[test]
+    fn mixed_local_seams_preserve_count_bounds_gaps_and_non_overlap() {
+        for count in 2..20 {
+            let mut layout = GridLayout::new(count);
+            for step in 0..160 {
+                let cells = layout.cells(AREA, 8);
+                assert_eq!(cells.len(), count, "count={count} step={step}");
+                let index = (step * 7 + step / 5) % count;
+                let before = cells[index];
+                let delta = if step % 7 == 0 { 900 } else { 23 };
+                let after = match step % 4 {
+                    0 => Rect {
+                        bottom: before.bottom + delta,
+                        ..before
+                    },
+                    1 => Rect {
+                        right: before.right + delta,
+                        ..before
+                    },
+                    2 => Rect {
+                        top: before.top - delta,
+                        ..before
+                    },
+                    _ => Rect {
+                        left: before.left - delta,
+                        ..before
+                    },
+                };
+                layout.resize(AREA, index, before, after, 8);
+                let next = layout.cells(AREA, 8);
+                assert_eq!(next.len(), count, "count={count} step={step}");
+                for (i, a) in next.iter().enumerate() {
+                    assert!(
+                        a.width() >= 64 && a.height() >= 64,
+                        "count={count} step={step} {a:?}"
+                    );
+                    assert!(a.left >= AREA.left && a.right <= AREA.right);
+                    assert!(a.top >= AREA.top && a.bottom <= AREA.bottom);
+                    for b in &next[i + 1..] {
+                        assert!(
+                            a.right <= b.left
+                                || b.right <= a.left
+                                || a.bottom <= b.top
+                                || b.bottom <= a.top,
+                            "count={count} step={step} {a:?} overlaps {b:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn resizing_horizontal_seams_transfers_space_between_neighbors() {
         let mut layout = GridLayout::new(2);
         let before = layout.cells(AREA, 8);
@@ -1243,7 +1730,7 @@ mod tests {
     }
 
     #[test]
-    fn corner_resize_changes_one_row_of_columns_and_all_row_heights() {
+    fn corner_resize_keeps_column_edges_linked_but_heights_independent() {
         let mut layout = GridLayout::new(4);
         let before = layout.cells(AREA, 8);
         let mut after = before[0];
@@ -1252,9 +1739,9 @@ mod tests {
         assert!(layout.resize(AREA, 0, before[0], after, 8));
         let cells = layout.cells(AREA, 8);
         assert_eq!(cells[0].right, after.right);
-        assert_eq!(cells[1].bottom, after.bottom);
+        assert_eq!(cells[1].bottom, before[1].bottom);
         assert_eq!(cells[2].top, before[2].top + 100);
-        assert_eq!(cells[2].right, before[2].right);
+        assert_eq!(cells[2].right, after.right);
         let mut after = cells[2];
         after.top -= 60;
         assert!(layout.resize(AREA, 2, cells[2], after, 8));

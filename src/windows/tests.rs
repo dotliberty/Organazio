@@ -275,6 +275,59 @@ fn resize_preview_is_absolute_reversible_and_does_not_mutate_initial_layout() {
 }
 
 #[test]
+fn column_boundary_preview_stays_local_past_old_promotion_threshold_and_is_reversible() {
+    let area = Rect {
+        left: 0,
+        top: 0,
+        right: 1200,
+        bottom: 800,
+    };
+    let initial = GridLayout::new(4);
+    let cells = initial.cells(area, GAP);
+    let order: Vec<_> = (1..=4).map(|hwnd| WindowId { hwnd, pid: 7 }).collect();
+    let mut session = ResizeSession::new(
+        Observed {
+            id: order[0],
+            monitor: 10,
+            area,
+        },
+        Snapshot {
+            desktop: Guid::default(),
+            windows: Vec::new(),
+            elevated: Vec::new(),
+            inaccessible: Vec::new(),
+        },
+        order.clone(),
+        initial.clone(),
+        cells[0],
+        cells.clone(),
+    );
+    for bottom in [450, 700, 500] {
+        let after = Rect { bottom, ..cells[0] };
+        let layout = session.layout_at(after);
+        let preview = layout.cells(area, GAP);
+        assert_eq!(preview[0], after);
+        assert_eq!(preview[1], cells[1]);
+        assert_eq!(preview[3], cells[3]);
+        assert_eq!(session.promotion, None);
+        assert_eq!(
+            session.neighbor_updates(&preview),
+            vec![(order[2], preview[2])]
+        );
+        assert_eq!(layout, session.layout_at(after));
+        session.preview = preview;
+    }
+    let restored = session.layout_at(cells[0]);
+    assert_eq!(restored, initial);
+    assert_eq!(
+        session.neighbor_updates(&restored.cells(area, GAP)),
+        vec![(order[2], cells[2])]
+    );
+    assert_eq!(session.initial, initial);
+    assert_eq!(session.order, order);
+}
+
+#[test]
 fn panel_dismissal_is_not_a_manager_action() {
     assert_eq!(MENU_ACTIONS[2], Action::Exit);
     assert_ne!(ESC_ID, BACK_ID);
