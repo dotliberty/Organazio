@@ -110,6 +110,16 @@ fn native_four_layers_and_original_flags_restore_without_focus_or_geometry_chang
                 ..bounds
             };
             assert_eq!(position_with_access(id, target, &mut frame), Some(true));
+            let mut pending = resize::PendingBatch::default();
+            pending.push(id, target, 0);
+            let started = Instant::now();
+            loop {
+                match pending.ready(started.elapsed().as_millis() as u64, visible_bounds) {
+                    Some(true) => break,
+                    Some(false) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                    None => panic!("own test window did not acknowledge accepted geometry"),
+                }
+            }
         }
         assert_eq!(frame.queries(), 1, "один PID читается один раз на шаг");
         assert_eq!(unsafe { GetForegroundWindow() }, foreground);

@@ -1,5 +1,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
+pub mod pacing;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct Rect {

@@ -11,7 +11,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
 
 type Handle = *mut c_void;
@@ -32,6 +32,7 @@ const KEYS_SIZE: (i32, i32) = (1100, 720);
 const STATIC_ID: usize = 200;
 const GAP: i32 = 6;
 static THREAD: AtomicU32 = AtomicU32::new(0);
+static LOCATION_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(C)]
@@ -758,12 +759,18 @@ impl State {
             return;
         };
         let started = Instant::now();
+        let budget = candidate.pacer.period_ns();
         let keep = self.resize_frame(&mut candidate, desktops);
-        candidate.metrics.record(started.elapsed());
+        let elapsed = started.elapsed();
+        candidate.metrics.record(elapsed, budget);
+        candidate.metrics.missed_intervals += candidate.pacer.complete(
+            candidate.now_ns(),
+            elapsed.as_nanos().min(u128::from(u64::MAX)) as u64,
+        );
         if keep {
             self.resize = Some(candidate);
         } else {
-            candidate.report("cancelled-context");
+            candidate.report(candidate.cancel_reason);
             self.dirty = true;
         }
     }
@@ -788,6 +795,17 @@ impl State {
             return false;
         };
         let now = candidate.now_ms();
+        match candidate.pending.ready(now, visible_bounds) {
+            Some(true) => {}
+            Some(false) => {
+                candidate.metrics.waiting_frames += 1;
+                return true;
+            }
+            None => {
+                candidate.cancel_reason = "pending-target-timeout-or-destroyed";
+                return false;
+            }
+        }
         let full = candidate.validation.needs_full(now);
         if candidate.last_bounds == Some(after) && !full {
             candidate.metrics.unchanged += 1;
@@ -837,7 +855,12 @@ impl State {
                     return false;
                 }
                 match position_with_access(id, cell, &mut frame) {
-                    Some(sent) => candidate.metrics.requests += u64::from(sent),
+                    Some(sent) => {
+                        candidate.metrics.requests += u64::from(sent);
+                        if sent {
+                            candidate.pending.push(id, cell, now);
+                        }
+                    }
                     None => return false,
                 }
             }
@@ -858,9 +881,6 @@ impl State {
             }
         }
         if self.paused || self.dragging.is_some() {
-            if self.dragging.is_some() {
-                self.update_resize(desktops);
-            }
             return;
         }
         // At idle, check only the desktop GUID and work areas without enumeration.
@@ -2726,14 +2746,22 @@ unsafe extern "system" fn event_callback(
         _ => false,
     };
     if relevant && !hwnd.is_null() {
+        // Координаты всё равно читаются актуальными на очередном кадре.
+        // События create/destroy/состава и конца жеста никогда не объединяются.
+        if event == 0x800b && LOCATION_WAKE_PENDING.swap(true, Ordering::Relaxed) {
+            return;
+        }
         // SAFETY: the queue exists before hook registration; the callback only posts events.
-        unsafe {
+        let posted = unsafe {
             PostThreadMessageW(
                 THREAD.load(Ordering::Relaxed),
                 WM_WAKE,
                 event as usize,
                 hwnd as isize,
-            );
+            )
+        };
+        if posted == 0 && event == 0x800b {
+            LOCATION_WAKE_PENDING.store(false, Ordering::Relaxed);
         }
     }
 }
@@ -2768,6 +2796,7 @@ impl Drop for Resources {
             }
         }
         THREAD.store(0, Ordering::Relaxed);
+        LOCATION_WAKE_PENDING.store(false, Ordering::Relaxed);
     }
 }
 
@@ -2838,23 +2867,25 @@ pub fn run() -> Result<(), String> {
         env!("CARGO_PKG_VERSION")
     );
     let mut state = State::new();
-    let mut timer_interval = 250;
+    let mut frame_timer = pacing::FrameTimer::new()?;
+    eprintln!(
+        "Organazio: resize pacing=monitor, high_resolution={}, idle=250ms",
+        frame_timer.high_resolution
+    );
     loop {
-        let interval = if state.resize.is_some() { 33 } else { 250 };
-        if interval != timer_interval {
-            // SAFETY: replace the interval of our existing thread timer, not a second timer.
-            if unsafe { SetTimer(null_mut(), resources.timer, interval, null()) } == 0 {
-                return Err(last_error("could not update the timer"));
-            }
-            timer_interval = interval;
+        // Частый путь не обслуживает тени/панель/слои. Просроченные кадры не догоняются.
+        if state
+            .resize
+            .as_ref()
+            .is_some_and(|session| session.remaining_ns() == 0)
+        {
+            state.update_resize(&desktops);
         }
-        // SAFETY: msg is a valid output structure; no HWND filter is applied.
-        let result = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
-        if result == -1 {
-            return Err(last_error("message queue failed"));
-        }
-        if result == 0 {
-            break;
+        let remaining = state.resize.as_ref().map(ResizeSession::remaining_ns);
+        match frame_timer.wait_message(&mut msg, remaining)? {
+            pacing::Wake::Quit => break,
+            pacing::Wake::Frame => continue,
+            pacing::Wake::Message => {}
         }
         if let Err(error) = panel.service_layout(state.paused) {
             eprintln!("Organazio: {error}");
@@ -2914,6 +2945,9 @@ pub fn run() -> Result<(), String> {
                 }
             }
             WM_WAKE => {
+                if msg.wparam == 0x800b {
+                    LOCATION_WAKE_PENDING.store(false, Ordering::Relaxed);
+                }
                 if resize_context_event(msg.wparam as u32) {
                     if let Some(session) = &mut state.resize {
                         session.validation.invalidate();
@@ -3006,6 +3040,8 @@ mod layers;
 #[path = "windows/resize.rs"]
 mod resize;
 use resize::ResizeSession;
+
+mod pacing;
 #[path = "windows/shadow.rs"]
 mod shadow;
 use distribution::DistributionBroker;
