@@ -618,6 +618,26 @@ pub struct StartupGate {
     previous: Option<u64>,
 }
 
+/// Полный контекст resize проверяется по событию и не реже раза в 250 мс.
+#[derive(Default)]
+pub struct ResizeValidation {
+    last_full_ms: u64,
+    invalidated: bool,
+}
+
+impl ResizeValidation {
+    pub fn invalidate(&mut self) {
+        self.invalidated = true;
+    }
+    pub fn needs_full(&self, now_ms: u64) -> bool {
+        self.invalidated || now_ms < self.last_full_ms || now_ms - self.last_full_ms >= 250
+    }
+    pub fn validated(&mut self, now_ms: u64) {
+        self.last_full_ms = now_ms;
+        self.invalidated = false;
+    }
+}
+
 impl StartupGate {
     /// Require one second of successful checks; gaps do not count as success.
     pub fn observe(&mut self, now_ms: u64, successful: bool) -> bool {
@@ -703,6 +723,37 @@ pub fn drag_position(origin: (i32, i32), pressed: (i32, i32), cursor: (i32, i32)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_full_validation_is_periodic_event_driven_and_not_cleared_on_failure() {
+        let mut policy = ResizeValidation::default();
+        for now in [0, 33, 66, 99, 132, 165, 198, 231] {
+            assert!(!policy.needs_full(now));
+        }
+        assert!(policy.needs_full(250));
+        assert!(policy.needs_full(300)); // Неуспешная попытка ничего не подтверждает.
+        policy.validated(300);
+        assert!(!policy.needs_full(301));
+        policy.invalidate();
+        assert!(policy.needs_full(301));
+        policy.validated(301);
+        assert!(!policy.needs_full(550));
+        assert!(policy.needs_full(551));
+        assert!(policy.needs_full(100)); // Обратный ход времени — консервативная проверка.
+    }
+
+    #[test]
+    fn resize_validation_reduces_full_scans_for_ten_seconds_of_stable_context() {
+        let mut policy = ResizeValidation::default();
+        let mut full_scans = 0;
+        for now in (33..=9900).step_by(33) {
+            if policy.needs_full(now) {
+                full_scans += 1;
+                policy.validated(now);
+            }
+        }
+        assert_eq!(full_scans, 37); // Раньше каждый из 300 шагов требовал snapshot.
+    }
 
     #[test]
     fn layers_return_previous_active_to_its_group_on_each_focus_change() {

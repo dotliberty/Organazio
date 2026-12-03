@@ -16,12 +16,20 @@ fn native_access_snapshot_excludes_higher_integrity_from_grid() {
     assert!(unsafe { CoInitializeEx(null(), 2) } >= 0);
     let _com = ComGuard;
     let desktops = DesktopManager::new().unwrap();
-    let current = snapshot(&desktops).expect("нужен определённый текущий рабочий стол");
+    let mut frame = access::FrameAccess::new();
+    let current = snapshot_with_access(&desktops, &mut frame)
+        .expect("нужен определённый текущий рабочий стол");
+    let snapshot_queries = frame.queries();
     for window in &current.windows {
-        assert!(access::can_manage(window.id));
+        assert!(frame.can_manage(window.id));
         assert!(!current.elevated.contains(&window.id));
         assert!(!current.inaccessible.iter().any(|&(id, _)| id == window.id));
     }
+    assert_eq!(
+        frame.queries(),
+        snapshot_queries,
+        "проверка участников уже проверенного снимка не перечитывает токены"
+    );
     if let Ok(pid) = std::env::var("ORGANAZIO_TEST_ELEVATED_PID") {
         let pid: u32 = pid.parse().unwrap();
         assert!(current.elevated.iter().any(|id| id.pid == pid));
@@ -90,6 +98,22 @@ fn native_four_layers_and_original_flags_restore_without_focus_or_geometry_chang
     let anchor = create(null_mut());
     let floating = create(null_mut());
     assert!(set_topmost(floating.0, true));
+    {
+        let mut frame = access::FrameAccess::new();
+        let foreground = unsafe { GetForegroundWindow() };
+        for id in [first.0, second.0, floating.0] {
+            let bounds = visible_bounds(id).unwrap();
+            assert_eq!(position_with_access(id, bounds, &mut frame), Some(false));
+            let target = Rect {
+                left: bounds.left + 8,
+                right: bounds.right + 8,
+                ..bounds
+            };
+            assert_eq!(position_with_access(id, target, &mut frame), Some(true));
+        }
+        assert_eq!(frame.queries(), 1, "один PID читается один раз на шаг");
+        assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+    }
     let mut manager = layers::NativeLayers::default();
     let foreground = unsafe { GetForegroundWindow() };
     let mut anchor_bounds = Rect::default();
@@ -187,6 +211,16 @@ fn resize_start_ignores_queued_location_dirtiness_but_not_changed_context() {
 }
 
 #[test]
+fn resize_invalidates_on_membership_and_state_not_every_location_or_focus_event() {
+    for event in [0x8000, 0x8001, 0x8002, 0x8003, 0x800a, 0x0016, 0x0017] {
+        assert!(resize_context_event(event));
+    }
+    for event in [3, 0x800b, 0x000a, 0x000b] {
+        assert!(!resize_context_event(event));
+    }
+}
+
+#[test]
 fn resize_preview_is_absolute_reversible_and_does_not_mutate_initial_layout() {
     let area = Rect {
         left: 0,
@@ -197,22 +231,23 @@ fn resize_preview_is_absolute_reversible_and_does_not_mutate_initial_layout() {
     let initial = GridLayout::new(4);
     let before = initial.cells(area, GAP)[0];
     let id = WindowId { hwnd: 1, pid: 7 };
-    let mut session = ResizeSession {
-        id,
-        snapshot: Snapshot {
+    let mut session = ResizeSession::new(
+        Observed {
+            id,
+            monitor: 10,
+            area,
+        },
+        Snapshot {
             desktop: Guid::default(),
             windows: Vec::new(),
             elevated: Vec::new(),
             inaccessible: Vec::new(),
         },
-        monitor: 10,
-        area,
-        order: (1..=4).map(|hwnd| WindowId { hwnd, pid: 7 }).collect(),
+        (1..=4).map(|hwnd| WindowId { hwnd, pid: 7 }).collect(),
+        initial.clone(),
         before,
-        preview: initial.cells(area, GAP),
-        promotion: None,
-        initial: initial.clone(),
-    };
+        initial.cells(area, GAP),
+    );
     let after = Rect {
         right: before.right + 100,
         bottom: before.bottom + 50,
@@ -258,22 +293,23 @@ fn resize_promotion_latches_for_one_gesture_without_changing_slot_order() {
     let initial = GridLayout::new(3);
     let before = initial.cells(area, GAP)[1];
     let order: Vec<_> = (1..=3).map(|hwnd| WindowId { hwnd, pid: 7 }).collect();
-    let mut session = ResizeSession {
-        id: order[1],
-        snapshot: Snapshot {
+    let mut session = ResizeSession::new(
+        Observed {
+            id: order[1],
+            monitor: 10,
+            area,
+        },
+        Snapshot {
             desktop: Guid::default(),
             windows: Vec::new(),
             elevated: Vec::new(),
             inaccessible: Vec::new(),
         },
-        monitor: 10,
-        area,
+        order.clone(),
+        initial.clone(),
         before,
-        order: order.clone(),
-        preview: initial.cells(area, GAP),
-        initial: initial.clone(),
-        promotion: None,
-    };
+        initial.cells(area, GAP),
+    );
     let below = Rect {
         bottom: 590,
         ..before
@@ -355,17 +391,18 @@ fn resize_context_rejects_desktop_monitor_membership_pid_and_order_changes() {
         elevated: Vec::new(),
         inaccessible: Vec::new(),
     };
-    let candidate = ResizeSession {
-        id,
-        monitor: 10,
+    let candidate = ResizeSession::new(
+        Observed {
+            id,
+            monitor: 10,
+            area,
+        },
+        current.clone(),
+        vec![id],
+        GridLayout::new(1),
         area,
-        order: vec![id],
-        before: area,
-        initial: GridLayout::new(1),
-        preview: vec![area],
-        promotion: None,
-        snapshot: current.clone(),
-    };
+        vec![area],
+    );
     let mut group = Group::default();
     group.reconcile(&[id]);
     assert!(candidate.matches(&current, &group));

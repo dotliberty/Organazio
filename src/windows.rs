@@ -399,8 +399,7 @@ struct Enumeration<'a> {
     windows: Vec<Observed>,
     elevated: Vec<WindowId>,
     inaccessible: Vec<(WindowId, access::AccessError)>,
-    own_integrity: Result<u32, access::AccessError>,
-    integrity: BTreeMap<u32, Result<u32, access::AccessError>>,
+    access: &'a mut access::FrameAccess,
     failed: bool,
 }
 
@@ -481,14 +480,7 @@ unsafe extern "system" fn enumerate(hwnd: Hwnd, data: isize) -> i32 {
             hwnd: hwnd as isize,
             pid,
         };
-        let integrity = *context
-            .integrity
-            .entry(pid)
-            .or_insert_with(|| access::process_integrity(pid));
-        if !id.live() {
-            return 1;
-        }
-        let access = access::compare(context.own_integrity, integrity);
+        let access = context.access.classify(id);
         if access != access::WindowAccess::HigherIntegrity
             && (!tile_style(hwnd) || IsZoomed(hwnd) != 0)
         {
@@ -550,6 +542,13 @@ unsafe extern "system" fn enumerate(hwnd: Hwnd, data: isize) -> i32 {
 }
 
 fn snapshot(desktops: &DesktopManager) -> Option<Snapshot> {
+    snapshot_with_access(desktops, &mut access::FrameAccess::new())
+}
+
+fn snapshot_with_access(
+    desktops: &DesktopManager,
+    access: &mut access::FrameAccess,
+) -> Option<Snapshot> {
     let desktop = desktops.current()?;
     let mut context = Enumeration {
         desktops,
@@ -557,8 +556,7 @@ fn snapshot(desktops: &DesktopManager) -> Option<Snapshot> {
         windows: Vec::new(),
         elevated: Vec::new(),
         inaccessible: Vec::new(),
-        own_integrity: access::own_integrity(),
-        integrity: BTreeMap::new(),
+        access,
         failed: false,
     };
     // SAFETY: context outlives the synchronous EnumWindows call.
@@ -600,58 +598,6 @@ impl Group {
             self.layout = GridLayout::new(self.order.len());
         }
         !self.order.is_empty()
-    }
-}
-
-struct ResizeSession {
-    id: WindowId,
-    snapshot: Snapshot,
-    monitor: isize,
-    area: Rect,
-    order: Vec<WindowId>,
-    before: Rect,
-    initial: GridLayout,
-    preview: Vec<Rect>,
-    promotion: Option<Direction>,
-}
-
-impl ResizeSession {
-    fn layout_at(&mut self, after: Rect) -> GridLayout {
-        let mut layout = self.initial.clone();
-        if let Some(index) = self.order.iter().position(|&id| id == self.id) {
-            if self.promotion.is_none() {
-                self.promotion =
-                    self.initial
-                        .promotion_direction(self.area, index, self.before, after, GAP);
-            }
-            if let Some(side) = self.promotion {
-                if layout.promote(self.area, index, side, after, GAP) {
-                    return layout;
-                }
-            }
-            layout.resize(self.area, index, self.before, after, GAP);
-        }
-        layout
-    }
-
-    fn neighbor_updates(&self, cells: &[Rect]) -> Vec<(WindowId, Rect)> {
-        self.order
-            .iter()
-            .zip(cells)
-            .enumerate()
-            .filter(|(index, (id, cell))| {
-                **id != self.id && self.preview.get(*index) != Some(*cell)
-            })
-            .map(|(_, (&id, &cell))| (id, cell))
-            .collect()
-    }
-
-    fn matches(&self, current: &Snapshot, group: &Group) -> bool {
-        self.snapshot == *current
-            && self.order == group.order
-            && current.windows.iter().any(|window| {
-                window.id == self.id && window.monitor == self.monitor && window.area == self.area
-            })
     }
 }
 
@@ -725,11 +671,12 @@ impl State {
 
     fn begin_interaction(&mut self, hwnd: isize, desktops: &DesktopManager) {
         self.dragging = Some(hwnd);
-        self.resize = None;
+        self.cancel_resize("replaced");
         if self.paused {
             return;
         }
-        let Some(current) = snapshot(desktops) else {
+        let mut frame = access::FrameAccess::new();
+        let Some(current) = snapshot_with_access(desktops, &mut frame) else {
             return;
         };
         if !self.can_begin_resize(&current) {
@@ -751,17 +698,23 @@ impl State {
         let Some(&before) = cells.get(index) else {
             return;
         };
-        self.resize = Some(ResizeSession {
-            id: window.id,
-            monitor: window.monitor,
-            area: window.area,
-            order: group.order.clone(),
+        let mut session = ResizeSession::new(
+            window.clone(),
+            current,
+            group.order.clone(),
+            group.layout.clone(),
             before,
-            initial: group.layout.clone(),
-            preview: cells,
-            promotion: None,
-            snapshot: current,
-        });
+            cells,
+        );
+        session.metrics.full_scans = 1;
+        session.metrics.integrity_queries = frame.queries();
+        self.resize = Some(session);
+    }
+
+    fn cancel_resize(&mut self, reason: &str) {
+        if let Some(session) = self.resize.take() {
+            session.report(reason);
+        }
     }
 
     fn finish_interaction(&mut self, hwnd: isize, desktops: &DesktopManager) {
@@ -776,72 +729,132 @@ impl State {
             return;
         };
         if self.paused || !candidate.id.live() || self.is_floating(candidate.id) {
+            candidate.report("cancelled-at-end");
             return;
         }
-        let Some(current) = snapshot(desktops) else {
-            return;
-        };
-        let Some(group) = self.groups.get_mut(&(current.desktop, candidate.monitor)) else {
-            return;
-        };
-        if !candidate.matches(&current, group) {
-            return;
-        }
-        let Some(after) = visible_bounds(candidate.id) else {
-            return;
-        };
-        group.layout = candidate.layout_at(after);
+        let mut frame = access::FrameAccess::new();
+        candidate.metrics.full_scans += 1;
+        let finished = (|| {
+            let current = snapshot_with_access(desktops, &mut frame)?;
+            let group = self.groups.get_mut(&(current.desktop, candidate.monitor))?;
+            if !candidate.matches(&current, group) {
+                return None;
+            }
+            let after = visible_bounds(candidate.id)?;
+            group.layout = candidate.layout_at(after);
+            Some(())
+        })()
+        .is_some();
+        candidate.metrics.integrity_queries += frame.queries();
+        candidate.report(if finished {
+            "finished"
+        } else {
+            "cancelled-at-end"
+        });
     }
 
     fn update_resize(&mut self, desktops: &DesktopManager) {
         let Some(mut candidate) = self.resize.take() else {
             return;
         };
-        if self.paused || !candidate.id.live() || self.is_floating(candidate.id) {
-            return;
+        let started = Instant::now();
+        let keep = self.resize_frame(&mut candidate, desktops);
+        candidate.metrics.record(started.elapsed());
+        if keep {
+            self.resize = Some(candidate);
+        } else {
+            candidate.report("cancelled-context");
+            self.dirty = true;
         }
-        let Some(current) = snapshot(desktops) else {
-            return;
+    }
+
+    fn resize_frame(&self, candidate: &mut ResizeSession, desktops: &DesktopManager) -> bool {
+        let desktop = candidate.snapshot.desktop;
+        if self.paused
+            || !candidate.id.live()
+            || self.is_floating(candidate.id)
+            || desktops.current() != Some(desktop)
+            || monitor_area(candidate.monitor) != Some(candidate.area)
+        {
+            return false;
+        }
+        let Some(group) = self.groups.get(&(desktop, candidate.monitor)) else {
+            return false;
         };
-        let Some(group) = self.groups.get(&(current.desktop, candidate.monitor)) else {
-            return;
-        };
-        if !candidate.matches(&current, group) {
-            return;
+        if group.order != candidate.order {
+            return false;
         }
         let Some(after) = visible_bounds(candidate.id) else {
-            return;
+            return false;
         };
-        let cells = candidate.layout_at(after).cells(candidate.area, GAP);
-        if cells.len() != candidate.order.len() {
-            return;
+        let now = candidate.now_ms();
+        let full = candidate.validation.needs_full(now);
+        if candidate.last_bounds == Some(after) && !full {
+            candidate.metrics.unchanged += 1;
+            return true;
         }
-        for (id, cell) in candidate.neighbor_updates(&cells) {
-            if !id.live()
-                || desktops.current() != Some(current.desktop)
-                || desktops.contains(id.handle()) != Some(true)
-                || !position(id, cell)
-            {
-                self.dirty = true;
-                return;
+        let mut frame = access::FrameAccess::new();
+        let keep = (|| {
+            if full {
+                candidate.metrics.full_scans += 1;
+                let Some(current) = snapshot_with_access(desktops, &mut frame) else {
+                    return false;
+                };
+                if !candidate.matches(&current, group) {
+                    return false;
+                }
+                candidate.validation.validated(now);
+            } else {
+                for &id in &candidate.order {
+                    if !id.live()
+                        || !observable(id.handle())
+                        || !tile_style(id.handle())
+                        || unsafe { IsZoomed(id.handle()) } != 0
+                        || unsafe { MonitorFromWindow(id.handle(), 2) } as isize
+                            != candidate.monitor
+                        || !frame.can_manage(id)
+                        || desktops.contains(id.handle()) != Some(true)
+                        || desktops.desktop(id.handle()) != Some(desktop)
+                    {
+                        return false;
+                    }
+                }
             }
-        }
-        candidate.preview = cells;
-        self.resize = Some(candidate);
+            if candidate.last_bounds == Some(after) {
+                candidate.metrics.unchanged += 1;
+                return true;
+            }
+            let cells = candidate.layout_at(after).cells(candidate.area, GAP);
+            candidate.metrics.layouts += 1;
+            if cells.len() != candidate.order.len() {
+                return false;
+            }
+            for (id, cell) in candidate.neighbor_updates(&cells) {
+                if desktops.current() != Some(desktop)
+                    || desktops.contains(id.handle()) != Some(true)
+                    || desktops.desktop(id.handle()) != Some(desktop)
+                {
+                    return false;
+                }
+                match position_with_access(id, cell, &mut frame) {
+                    Some(sent) => candidate.metrics.requests += u64::from(sent),
+                    None => return false,
+                }
+            }
+            candidate.preview = cells;
+            candidate.last_bounds = Some(after);
+            true
+        })();
+        candidate.metrics.integrity_queries += frame.queries();
+        keep
     }
 
     fn refresh(&mut self, desktops: &DesktopManager) {
-        if self.resize.as_ref().is_some_and(|candidate| {
-            desktops.current() != Some(candidate.snapshot.desktop)
-                || monitor_area(candidate.monitor) != Some(candidate.area)
-        }) {
-            self.resize = None;
-        }
         if let Some(hwnd) = self.dragging {
             // SAFETY: check whether the window being dragged still exists.
             if unsafe { IsWindow(hwnd as Hwnd) } == 0 {
                 self.dragging = None;
-                self.resize = None;
+                self.cancel_resize("window-destroyed");
             }
         }
         if self.paused || self.dragging.is_some() {
@@ -932,7 +945,7 @@ impl State {
     fn command(&mut self, action: Action, desktops: &DesktopManager) {
         if matches!(action, Action::TogglePause) {
             self.paused = !self.paused;
-            self.resize = None;
+            self.cancel_resize("pause-toggle");
             if self.paused {
                 self.layers.restore();
             } else {
@@ -1090,23 +1103,26 @@ fn visible_bounds(id: WindowId) -> Option<Rect> {
 }
 
 fn position(id: WindowId, cell: Rect) -> bool {
-    if !access::can_manage(id) {
-        return false;
+    position_with_access(id, cell, &mut access::FrameAccess::new()).is_some()
+}
+
+/// Some(false) — размеры уже совпали, Some(true) — команда принята, None — отказ.
+fn position_with_access(id: WindowId, cell: Rect, frame: &mut access::FrameAccess) -> Option<bool> {
+    if !frame.can_manage(id) {
+        return None;
     }
     // SAFETY: validated HWND; output RECTs are valid stack variables.
     unsafe {
         if IsIconic(id.handle()) != 0 || IsZoomed(id.handle()) != 0 {
-            return false;
+            return None;
         }
         let mut outer = Rect::default();
-        let Some(visible) = visible_bounds(id) else {
-            return false;
-        };
+        let visible = visible_bounds(id)?;
         if GetWindowRect(id.handle(), &mut outer) == 0 {
-            return false;
+            return None;
         }
         if visible == cell {
-            return true;
+            return Some(false);
         }
         // DWM bounds exclude the invisible border; SetWindowPos includes it.
         let target = Rect {
@@ -1123,7 +1139,9 @@ fn position(id: WindowId, cell: Rect) -> bool {
             target.width(),
             target.height(),
             0x0010 | 0x0200 | 0x4000 | 0x0004, // NOACTIVATE | NOOWNERZORDER | ASYNC | NOZORDER
-        ) != 0
+        )
+        .ne(&0)
+        .then_some(true)
     }
 }
 
@@ -2689,6 +2707,10 @@ fn panel_keyboard_message(message: u32) -> bool {
     (0x0100..=0x0109).contains(&message)
 }
 
+fn resize_context_event(event: u32) -> bool {
+    matches!(event, 0x8000..=0x8003 | 0x800a | 0x0016 | 0x0017)
+}
+
 unsafe extern "system" fn event_callback(
     _hook: Handle,
     event: u32,
@@ -2700,7 +2722,7 @@ unsafe extern "system" fn event_callback(
 ) {
     let relevant = match event {
         3 | 0x000a | 0x000b | 0x0016 | 0x0017 => true,
-        0x8000..=0x8003 | 0x800b => object == 0 && child == 0,
+        0x8000..=0x8003 | 0x800a | 0x800b => object == 0 && child == 0,
         _ => false,
     };
     if relevant && !hwnd.is_null() {
@@ -2892,6 +2914,11 @@ pub fn run() -> Result<(), String> {
                 }
             }
             WM_WAKE => {
+                if resize_context_event(msg.wparam as u32) {
+                    if let Some(session) = &mut state.resize {
+                        session.validation.invalidate();
+                    }
+                }
                 match msg.wparam as u32 {
                     0x000a => state.begin_interaction(msg.lparam, &desktops),
                     0x000b => state.finish_interaction(msg.lparam, &desktops),
@@ -2906,13 +2933,13 @@ pub fn run() -> Result<(), String> {
                             .as_ref()
                             .is_some_and(|candidate| candidate.id.hwnd == msg.lparam)
                         {
-                            state.resize = None;
+                            state.cancel_resize("window-destroyed");
                         }
                         if state.dragging == Some(msg.lparam) {
                             state.dragging = None;
                         }
                     }
-                    0x0016 => state.resize = None,
+                    0x0016 => state.cancel_resize("minimized"),
                     0x800b
                         if state.resize.as_ref().is_some_and(|candidate| {
                             // SAFETY: read-only eligibility checks do not change the target.
@@ -2924,7 +2951,7 @@ pub fn run() -> Result<(), String> {
                             }
                         }) =>
                     {
-                        state.resize = None;
+                        state.cancel_resize("window-context");
                     }
                     _ => {}
                 }
@@ -2976,6 +3003,9 @@ mod access;
 mod distribution;
 #[path = "windows/layers.rs"]
 mod layers;
+#[path = "windows/resize.rs"]
+mod resize;
+use resize::ResizeSession;
 #[path = "windows/shadow.rs"]
 mod shadow;
 use distribution::DistributionBroker;

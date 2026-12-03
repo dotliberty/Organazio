@@ -1,5 +1,6 @@
 //! Проверка границы прав без попыток повысить привилегии.
 use super::{Handle, WindowId};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::null_mut;
@@ -134,11 +135,15 @@ pub(super) fn compare(
     }
 }
 
-pub(super) fn classify(id: WindowId, own: Result<u32, AccessError>) -> WindowAccess {
+fn classify_with(
+    id: WindowId,
+    own: Result<u32, AccessError>,
+    target: impl FnOnce() -> Result<u32, AccessError>,
+) -> WindowAccess {
     if !id.live() {
         return WindowAccess::Unknown(AccessError::StaleWindow);
     }
-    let result = compare(own, process_integrity(id.pid));
+    let result = compare(own, target());
     if id.live() {
         result
     } else {
@@ -146,13 +151,73 @@ pub(super) fn classify(id: WindowId, own: Result<u32, AccessError>) -> WindowAcc
     }
 }
 
+/// Только один шаг: PID-кэш никогда не хранится в State или ResizeSession.
+pub(super) struct FrameAccess {
+    own: Result<u32, AccessError>,
+    processes: BTreeMap<u32, Result<u32, AccessError>>,
+    queries: u64,
+}
+
+impl FrameAccess {
+    pub(super) fn new() -> Self {
+        let own = own_integrity();
+        let mut processes = BTreeMap::new();
+        // SAFETY: чтение идентификатора нашего процесса.
+        processes.insert(unsafe { super::GetCurrentProcessId() }, own);
+        Self {
+            own,
+            processes,
+            queries: 1,
+        }
+    }
+
+    fn integrity(&mut self, pid: u32) -> Result<u32, AccessError> {
+        *self.processes.entry(pid).or_insert_with(|| {
+            self.queries += 1;
+            process_integrity(pid)
+        })
+    }
+
+    pub(super) fn classify(&mut self, id: WindowId) -> WindowAccess {
+        classify_with(id, self.own, || self.integrity(id.pid))
+    }
+
+    pub(super) fn can_manage(&mut self, id: WindowId) -> bool {
+        self.classify(id) == WindowAccess::Manageable
+    }
+
+    pub(super) fn queries(&self) -> u64 {
+        self.queries
+    }
+}
+
 pub(super) fn can_manage(id: WindowId) -> bool {
-    classify(id, own_integrity()) == WindowAccess::Manageable
+    classify_with(id, own_integrity(), || process_integrity(id.pid)) == WindowAccess::Manageable
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn access_queries_are_shared_only_inside_one_frame_including_failures() {
+        let pid = unsafe { super::super::GetCurrentProcessId() };
+        let mut first = FrameAccess::new();
+        for _ in 0..30 {
+            assert!(first.integrity(pid).is_ok());
+        }
+        assert_eq!(first.queries(), 1);
+        for _ in 0..30 {
+            assert!(first.integrity(0).is_err());
+        }
+        assert_eq!(first.queries(), 2);
+        assert!(!first.can_manage(WindowId { hwnd: 0, pid }));
+        assert_eq!(first.queries(), 2);
+        let mut next = FrameAccess::new();
+        assert_eq!(next.queries(), 1);
+        assert!(next.integrity(0).is_err());
+        assert_eq!(next.queries(), 2);
+    }
 
     #[test]
     fn integrity_comparison_does_not_guess_when_queries_fail() {
