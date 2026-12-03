@@ -598,6 +598,10 @@ fn z_order() -> Option<Vec<WindowId>> {
 }
 
 fn lower_window(id: WindowId) -> Result<(), String> {
+    // Активное окно нельзя оставлять foreground, но уводить за другие окна.
+    if unsafe { GetForegroundWindow() } == id.handle() {
+        return Err("активное окно сохраняет приоритет".into());
+    }
     if !access::can_manage(id) {
         return Err("недостаточные или неизвестные права".into());
     }
@@ -647,6 +651,9 @@ fn lower_window(id: WindowId) -> Result<(), String> {
             return Err(last_error("не удалось прочитать границы"));
         }
         let foreground = GetForegroundWindow();
+        if foreground == id.handle() {
+            return Err("окно стало активным во время проверки".into());
+        }
         if SetWindowPos(id.handle(), 1isize as Hwnd, 0, 0, 0, 0, 0x0013) == 0 {
             return Err(last_error("Windows отклонила опускание"));
         }
@@ -683,6 +690,9 @@ fn lower_tiled_once(
         return report;
     };
     for id in order.into_iter().filter(|id| selected.contains(id)) {
+        if unsafe { GetForegroundWindow() } == id.handle() {
+            continue;
+        }
         if desktops.current() != Some(current.desktop)
             || desktops.contains(id.handle()) != Some(true)
             || desktops.desktop(id.handle()) != Some(current.desktop)
@@ -1072,14 +1082,19 @@ impl State {
             .filter(|window| !self.is_floating(window.id))
             .map(|window| window.id)
             .collect();
-        let selected = self
-            .lowering
-            .observe(current.desktop, &current.elevated, &tiled);
+        let foreground = unsafe { GetForegroundWindow() };
+        let focused = tiled.iter().copied().find(|id| id.handle() == foreground);
+        let selected =
+            self.lowering
+                .observe_except(current.desktop, &current.elevated, &tiled, focused);
         if !selected.is_empty() {
             let report = lower_tiled_once(desktops, &current, &selected);
-            if report.failed != 0 || !report.verified {
-                eprintln!("Organazio: однократное опускание: {report:?}");
-            }
+            eprintln!(
+                "Organazio: однократное опускание: принято={}, отказов={}, проверено={}",
+                report.accepted.len(),
+                report.failed,
+                report.verified
+            );
         }
         self.applied = Some(current);
     }

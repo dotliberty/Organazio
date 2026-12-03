@@ -62,6 +62,19 @@ impl<C: Eq, W: Eq + Copy> LoweringPolicy<C, W> {
         self.attempted.retain(|id| !removed(id));
     }
 
+    pub fn observe_except(
+        &mut self,
+        context: C,
+        elevated: &[W],
+        tiled: &[W],
+        foreground: Option<W>,
+    ) -> Vec<W> {
+        self.observe(context, elevated, tiled)
+            .into_iter()
+            .filter(|id| Some(*id) != foreground)
+            .collect()
+    }
+
     pub fn observe(&mut self, context: C, elevated: &[W], tiled: &[W]) -> Vec<W> {
         if self.context.as_ref() != Some(&context)
             || elevated.iter().any(|id| !self.elevated.contains(id))
@@ -638,6 +651,22 @@ pub fn drag_position(origin: (i32, i32), pressed: (i32, i32), cursor: (i32, i32)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lowering_never_selects_foreground_or_defers_it_until_focus_changes() {
+        let mut policy = LoweringPolicy::default();
+        assert_eq!(
+            policy.observe_except(1, &[90], &[10, 20], Some(10)),
+            vec![20]
+        );
+        assert!(policy
+            .observe_except(1, &[90], &[10, 20], Some(20))
+            .is_empty());
+        assert_eq!(
+            policy.observe_except(1, &[90, 91], &[10, 20], Some(20)),
+            vec![10]
+        );
+    }
 
     #[test]
     fn lowering_is_once_per_window_not_once_per_focus_order_or_resize() {
