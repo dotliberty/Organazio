@@ -613,6 +613,7 @@ struct State {
     dirty: bool,
     layers: layers::NativeLayers,
     layers_dirty: bool,
+    diagnostic_hz: Option<u32>,
 }
 
 impl State {
@@ -628,6 +629,7 @@ impl State {
             dirty: true,
             layers: layers::NativeLayers::default(),
             layers_dirty: true,
+            diagnostic_hz: None,
         }
     }
 
@@ -706,6 +708,7 @@ impl State {
             group.layout.clone(),
             before,
             cells,
+            self.diagnostic_hz,
         );
         session.metrics.full_scans = 1;
         session.metrics.integrity_queries = frame.queries();
@@ -795,7 +798,7 @@ impl State {
             return false;
         };
         let now = candidate.now_ms();
-        match candidate.pending.ready(now, visible_bounds) {
+        match candidate.pending.ready(candidate.now_ns(), visible_bounds) {
             Some(true) => {}
             Some(false) => {
                 candidate.metrics.waiting_frames += 1;
@@ -854,11 +857,12 @@ impl State {
                 {
                     return false;
                 }
+                let sent_ns = candidate.now_ns();
                 match position_with_access(id, cell, &mut frame) {
                     Some(sent) => {
                         candidate.metrics.requests += u64::from(sent);
                         if sent {
-                            candidate.pending.push(id, cell, now);
+                            candidate.pending.push(id, cell, sent_ns);
                         }
                     }
                     None => return false,
@@ -2805,6 +2809,14 @@ fn last_error(context: &str) -> String {
 }
 
 pub fn run() -> Result<(), String> {
+    let diagnostic_value = std::env::var("ORGANAZIO_RESIZE_COMMAND_HZ");
+    let diagnostic_hz = match diagnostic_value {
+        Ok(ref value) => crate::model::pacing::parse_diagnostic_hz(Some(value)),
+        Err(std::env::VarError::NotPresent) => crate::model::pacing::parse_diagnostic_hz(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("ORGANAZIO_RESIZE_COMMAND_HZ: значение должно быть Unicode".into());
+        }
+    }?;
     let mut resources = Resources::default();
     let mutex_name: Vec<u16> = "Local\\Organazio.SingleInstance"
         .encode_utf16()
@@ -2867,9 +2879,11 @@ pub fn run() -> Result<(), String> {
         env!("CARGO_PKG_VERSION")
     );
     let mut state = State::new();
+    state.diagnostic_hz = diagnostic_hz;
     let mut frame_timer = pacing::FrameTimer::new()?;
     eprintln!(
-        "Organazio: resize pacing=monitor, high_resolution={}, idle=250ms",
+        "Organazio: resize pacing=monitor, diagnostic_cap_hz={}, high_resolution={}, idle=250ms",
+        diagnostic_hz.map_or_else(|| "none".to_string(), |hz| hz.to_string()),
         frame_timer.high_resolution
     );
     loop {

@@ -257,6 +257,7 @@ fn resize_preview_is_absolute_reversible_and_does_not_mutate_initial_layout() {
         initial.clone(),
         before,
         initial.cells(area, GAP),
+        None,
     );
     let after = Rect {
         right: before.right + 100,
@@ -311,6 +312,7 @@ fn column_boundary_preview_stays_local_past_old_promotion_threshold_and_is_rever
         initial.clone(),
         cells[0],
         cells.clone(),
+        None,
     );
     for bottom in [450, 700, 500] {
         let after = Rect { bottom, ..cells[0] };
@@ -364,6 +366,7 @@ fn vertical_boundary_preview_stays_local_past_old_threshold_and_is_reversible() 
         initial.clone(),
         cells[0],
         cells.clone(),
+        None,
     );
     for right in [700, 1000, 800] {
         let after = Rect { right, ..cells[0] };
@@ -424,6 +427,7 @@ fn resize_promotion_latches_for_one_gesture_without_changing_slot_order() {
         initial.clone(),
         before,
         initial.cells(area, GAP),
+        None,
     );
     let below = Rect {
         bottom: 590,
@@ -517,6 +521,7 @@ fn resize_context_rejects_desktop_monitor_membership_pid_and_order_changes() {
         GridLayout::new(1),
         area,
         vec![area],
+        None,
     );
     let mut group = Group::default();
     group.reconcile(&[id]);
