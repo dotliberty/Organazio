@@ -114,10 +114,14 @@ fn native_four_layers_and_original_flags_restore_without_focus_or_geometry_chang
             pending.push(id, target, 0);
             let started = Instant::now();
             loop {
-                match pending.ready(started.elapsed().as_millis() as u64, visible_bounds) {
-                    Some(true) => break,
-                    Some(false) => std::thread::sleep(std::time::Duration::from_millis(1)),
-                    None => panic!("own test window did not acknowledge accepted geometry"),
+                match pending.ready(started.elapsed().as_nanos() as u64, visible_bounds) {
+                    PendingStatus::Ready => break,
+                    PendingStatus::Waiting => {
+                        std::thread::sleep(std::time::Duration::from_millis(1))
+                    }
+                    PendingStatus::Stalled | PendingStatus::Missing => {
+                        panic!("own test window did not acknowledge accepted geometry");
+                    }
                 }
             }
         }

@@ -701,6 +701,16 @@ impl State {
         let Some(&before) = cells.get(index) else {
             return;
         };
+        // Начальная раскладка не становится «подтверждённой» только по факту
+        // принятия SetWindowPos: соседи должны действительно занимать ячейки.
+        if group
+            .order
+            .iter()
+            .zip(&cells)
+            .any(|(&id, &cell)| id != window.id && visible_bounds(id) != Some(cell))
+        {
+            return;
+        }
         let mut session = ResizeSession::new(
             window.clone(),
             current,
@@ -745,15 +755,20 @@ impl State {
                 return None;
             }
             let after = visible_bounds(candidate.id)?;
-            group.layout = candidate.layout_at(after);
-            Some(())
-        })()
-        .is_some();
+            if candidate.observe_pending(candidate.now_ns(), visible_bounds)
+                == PendingStatus::Missing
+            {
+                return None;
+            }
+            let (layout, fallback) = candidate.final_layout(after, visible_bounds);
+            group.layout = layout;
+            Some(fallback)
+        })();
         candidate.metrics.integrity_queries += frame.queries();
-        candidate.report(if finished {
-            "finished"
-        } else {
-            "cancelled-at-end"
+        candidate.report(match finished {
+            Some(false) => "finished",
+            Some(true) => "finished-confirmed-fallback",
+            None => "cancelled-at-end",
         });
     }
 
@@ -798,19 +813,8 @@ impl State {
             return false;
         };
         let now = candidate.now_ms();
-        match candidate.pending.ready(candidate.now_ns(), visible_bounds) {
-            Some(true) => {}
-            Some(false) => {
-                candidate.metrics.waiting_frames += 1;
-                return true;
-            }
-            None => {
-                candidate.cancel_reason = "pending-target-timeout-or-destroyed";
-                return false;
-            }
-        }
         let full = candidate.validation.needs_full(now);
-        if candidate.last_bounds == Some(after) && !full {
+        if candidate.unchanged_at(after) && !full {
             candidate.metrics.unchanged += 1;
             return true;
         }
@@ -841,11 +845,39 @@ impl State {
                     }
                 }
             }
-            if candidate.last_bounds == Some(after) {
+            let recovery_layout =
+                match candidate.observe_pending(candidate.now_ns(), visible_bounds) {
+                    PendingStatus::Missing => {
+                        candidate.cancel_reason = "pending-target-missing";
+                        return false;
+                    }
+                    PendingStatus::Waiting => {
+                        candidate.metrics.waiting_frames += 1;
+                        return true;
+                    }
+                    PendingStatus::Stalled => {
+                        candidate.stalled();
+                        let Some(layout) = candidate.prepare_recovery(after) else {
+                            candidate.metrics.waiting_frames += 1;
+                            return true;
+                        };
+                        Some(layout)
+                    }
+                    PendingStatus::Ready => {
+                        if !candidate.resume_if_safe(after) {
+                            candidate.metrics.waiting_frames += 1;
+                            return true;
+                        }
+                        None
+                    }
+                };
+            let recovering = recovery_layout.is_some();
+            if !recovering && candidate.last_bounds == Some(after) {
                 candidate.metrics.unchanged += 1;
                 return true;
             }
-            let cells = candidate.layout_at(after).cells(candidate.area, GAP);
+            let layout = recovery_layout.unwrap_or_else(|| candidate.layout_at(after));
+            let cells = layout.cells(candidate.area, GAP);
             candidate.metrics.layouts += 1;
             if cells.len() != candidate.order.len() {
                 return false;
@@ -868,8 +900,7 @@ impl State {
                     None => return false,
                 }
             }
-            candidate.preview = cells;
-            candidate.last_bounds = Some(after);
+            candidate.submitted(layout, (!recovering).then_some(after));
             true
         })();
         candidate.metrics.integrity_queries += frame.queries();
@@ -3053,7 +3084,7 @@ mod distribution;
 mod layers;
 #[path = "windows/resize.rs"]
 mod resize;
-use resize::ResizeSession;
+use resize::{PendingStatus, ResizeSession};
 
 mod pacing;
 #[path = "windows/shadow.rs"]
