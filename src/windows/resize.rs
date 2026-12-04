@@ -1,8 +1,10 @@
 //! Состояние одного жеста и сводные замеры, без покадрового вывода.
+use super::resize_trace::{ResizeTrace, TargetTrace, Transition};
 use super::*;
 use crate::model::pacing::{diagnostic_target_hz, FramePacer};
 use crate::model::resize_feedback::RecoveryGate;
 use crate::model::ResizeValidation;
+use std::cell::RefCell;
 use std::time::Duration;
 
 #[derive(Default)]
@@ -52,6 +54,7 @@ struct PendingTarget {
     target: Rect,
     sent_ns: u64,
     confirmed: bool,
+    actual: Option<Rect>,
 }
 
 #[derive(Default)]
@@ -72,21 +75,34 @@ impl PendingBatch {
             target,
             sent_ns: now_ns,
             confirmed: false,
+            actual: None,
         });
         self.neighbors.entry(id).or_default().requests += 1;
     }
 
+    #[cfg(test)]
     pub fn ready(
         &mut self,
         now_ns: u64,
+        bounds: impl FnMut(WindowId) -> Option<Rect>,
+    ) -> PendingStatus {
+        self.observe(now_ns, bounds, |_, _| {})
+    }
+
+    fn observe(
+        &mut self,
+        now_ns: u64,
         mut bounds: impl FnMut(WindowId) -> Option<Rect>,
+        mut observed: impl FnMut(PendingStatus, &[PendingTarget]),
     ) -> PendingStatus {
         if self.targets.is_empty() {
             return PendingStatus::Ready;
         }
         let mut complete = true;
         for target in &mut self.targets {
-            let Some(actual) = bounds(target.id) else {
+            target.actual = bounds(target.id);
+            let Some(actual) = target.actual else {
+                observed(PendingStatus::Missing, &self.targets);
                 return PendingStatus::Missing;
             };
             let matches = actual == target.target;
@@ -100,14 +116,18 @@ impl PendingBatch {
                 metrics.max_ns = metrics.max_ns.max(elapsed);
             }
         }
-        if complete {
-            self.targets.clear();
+        let status = if complete {
             PendingStatus::Ready
         } else if now_ns.saturating_sub(self.since_ns) >= 250_000_000 {
             PendingStatus::Stalled
         } else {
             PendingStatus::Waiting
+        };
+        observed(status, &self.targets);
+        if complete {
+            self.targets.clear();
         }
+        status
     }
 }
 
@@ -136,6 +156,9 @@ pub(super) struct ResizeSession {
     recovery: Option<RecoveryGate>,
     started: Instant,
     reported: Cell<bool>,
+    trace: RefCell<ResizeTrace>,
+    pending_status: PendingStatus,
+    observed_input: Rect,
 }
 
 impl ResizeSession {
@@ -175,11 +198,18 @@ impl ResizeSession {
             recovery: None,
             started: Instant::now(),
             reported: Cell::new(false),
+            trace: RefCell::new(ResizeTrace::new()),
+            pending_status: PendingStatus::Ready,
+            observed_input: before,
         }
     }
 
     pub fn now_ms(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
+    }
+
+    pub fn observe_input(&mut self, input: Rect) {
+        self.observed_input = input;
     }
 
     pub fn now_ns(&self) -> u64 {
@@ -202,7 +232,46 @@ impl ResizeSession {
         now_ns: u64,
         bounds: impl FnMut(WindowId) -> Option<Rect>,
     ) -> PendingStatus {
-        let status = self.pending.ready(now_ns, bounds);
+        let watched = self.recovery.is_some() || self.pending_status == PendingStatus::Stalled;
+        let previous = self.pending_status;
+        let mut targets = Vec::new();
+        let status = self.pending.observe(now_ns, bounds, |status, pending| {
+            if status != previous
+                && (matches!(status, PendingStatus::Stalled | PendingStatus::Missing)
+                    || (status == PendingStatus::Ready && watched))
+            {
+                targets = pending
+                    .iter()
+                    .map(|target| TargetTrace {
+                        id: target.id,
+                        target: target.target,
+                        actual: target.actual,
+                    })
+                    .collect();
+            }
+        });
+        if status != self.pending_status
+            && (matches!(status, PendingStatus::Stalled | PendingStatus::Missing)
+                || (status == PendingStatus::Ready && watched))
+        {
+            self.record_transition(
+                now_ns,
+                match status {
+                    PendingStatus::Ready
+                        if self.recovery.as_ref().is_some_and(RecoveryGate::attempted) =>
+                    {
+                        "recovery-confirmed"
+                    }
+                    PendingStatus::Ready => "late-original-confirmed",
+                    PendingStatus::Stalled => "target-timeout",
+                    _ => "target-missing",
+                },
+                Self::status_name(self.pending_status),
+                Self::status_name(status),
+                targets,
+            );
+        }
+        self.pending_status = status;
         if status == PendingStatus::Ready {
             if let Some((layout, promotion, input)) = self.submitted_layout.take() {
                 self.confirmed_layout = layout;
@@ -228,11 +297,19 @@ impl ResizeSession {
     }
 
     pub fn prepare_recovery(&mut self, after: Rect) -> Option<GridLayout> {
+        self.observed_input = after;
         let gate = self.recovery.as_mut()?;
         if !gate.can_recover(after) {
             return None;
         }
         gate.mark_attempted();
+        self.record_transition(
+            self.now_ns(),
+            "recovery-prepared",
+            "stalled",
+            "recovering",
+            self.target_trace(),
+        );
         // Это прекращает ожидание старой цели, а не отменяет ASYNC-команду в ОС.
         self.pending.targets.clear();
         self.submitted_layout = None;
@@ -244,11 +321,19 @@ impl ResizeSession {
     }
 
     pub fn resume_if_safe(&mut self, after: Rect) -> bool {
+        self.observed_input = after;
         if let Some(gate) = &self.recovery {
             if !gate.attempted() || !gate.returned_to_safe(after) {
                 return false;
             }
             self.recovery = None;
+            self.record_transition(
+                self.now_ns(),
+                "safe-resume",
+                "recovering",
+                "ready",
+                Vec::new(),
+            );
         }
         true
     }
@@ -256,11 +341,28 @@ impl ResizeSession {
     pub fn submitted(&mut self, layout: GridLayout, after: Option<Rect>) {
         self.preview = layout.cells(self.area, GAP);
         self.last_bounds = after;
+        if let Some(after) = after {
+            self.observed_input = after;
+        }
         self.submitted_layout = Some((
             layout,
             self.promotion,
             after.unwrap_or(self.confirmed_input),
         ));
+        self.pending_status = if self.pending.targets.is_empty() {
+            PendingStatus::Ready
+        } else {
+            PendingStatus::Waiting
+        };
+        if after.is_none() {
+            self.record_transition(
+                self.now_ns(),
+                "recovery-submitted",
+                "recovering",
+                Self::status_name(self.pending_status),
+                self.target_trace(),
+            );
+        }
     }
 
     pub fn final_layout(
@@ -268,20 +370,118 @@ impl ResizeSession {
         after: Rect,
         mut bounds: impl FnMut(WindowId) -> Option<Rect>,
     ) -> (GridLayout, bool) {
-        if self.pending.targets.is_empty() && self.resume_if_safe(after) {
+        self.observed_input = after;
+        let reason = if !self.pending.targets.is_empty() {
+            "final-pending"
+        } else if !self.resume_if_safe(after) {
+            "final-unsafe-return"
+        } else {
             let layout = self.layout_at(after);
             let cells = layout.cells(self.area, GAP);
-            if cells.len() == self.order.len()
-                && self
-                    .order
-                    .iter()
-                    .zip(cells)
-                    .all(|(&id, cell)| id == self.id || bounds(id) == Some(cell))
-            {
+            if cells.len() != self.order.len() {
+                self.record_transition(
+                    self.now_ns(),
+                    "final-cell-count-mismatch",
+                    "active",
+                    "confirmed-fallback",
+                    Vec::new(),
+                );
+                return (self.confirmed_layout.clone(), true);
+            }
+            let mut mismatch = Vec::new();
+            let matches = self.order.iter().zip(&cells).all(|(&id, &cell)| {
+                if id == self.id {
+                    return true;
+                }
+                let actual = bounds(id);
+                if actual != Some(cell) {
+                    mismatch.push(TargetTrace {
+                        id,
+                        target: cell,
+                        actual,
+                    });
+                    return false;
+                }
+                true
+            });
+            if matches {
+                self.record_transition(
+                    self.now_ns(),
+                    "final-current",
+                    "active",
+                    "finished",
+                    Vec::new(),
+                );
                 return (layout, false);
             }
-        }
+            self.record_transition(
+                self.now_ns(),
+                "final-neighbor-mismatch",
+                "active",
+                "confirmed-fallback",
+                mismatch,
+            );
+            return (self.confirmed_layout.clone(), true);
+        };
+        self.record_transition(
+            self.now_ns(),
+            reason,
+            "active",
+            "confirmed-fallback",
+            self.target_trace(),
+        );
         (self.confirmed_layout.clone(), true)
+    }
+
+    fn status_name(status: PendingStatus) -> &'static str {
+        match status {
+            PendingStatus::Ready => "ready",
+            PendingStatus::Waiting => "waiting",
+            PendingStatus::Stalled => "stalled",
+            PendingStatus::Missing => "missing",
+        }
+    }
+
+    fn target_trace(&self) -> Vec<TargetTrace> {
+        self.pending
+            .targets
+            .iter()
+            .map(|target| TargetTrace {
+                id: target.id,
+                target: target.target,
+                actual: target.actual,
+            })
+            .collect()
+    }
+
+    fn record_transition(
+        &mut self,
+        at_ns: u64,
+        event: &'static str,
+        from: &'static str,
+        to: &'static str,
+        targets: Vec<TargetTrace>,
+    ) {
+        let recovery_command = event != "recovery-prepared"
+            && self.recovery.as_ref().is_some_and(RecoveryGate::attempted);
+        self.trace.get_mut().record(Transition {
+            at_ns,
+            event,
+            from,
+            to,
+            input: self.observed_input,
+            requested_input: self.last_bounds,
+            safe_input: self.confirmed_input,
+            confirmed: self
+                .order
+                .iter()
+                .copied()
+                .zip(self.confirmed_layout.cells(self.area, GAP))
+                .collect(),
+            promotion: self.promotion,
+            recovery_command,
+            targets,
+        });
     }
 
     pub fn report(&self, result: &str) {
@@ -291,7 +491,7 @@ impl ResizeSession {
         let m = &self.metrics;
         let seconds = self.started.elapsed().as_secs_f64().max(0.001);
         eprintln!(
-            "Organazio: resize HWND={} PID={} result={} monitor_hz={} target_hz={} step_hz={:.1} period_us={} frames={} avg_us={} max_us={} over_budget={} missed_intervals={} waiting={} outstanding={} full_scans={} integrity_queries={} layouts={} requests={} unchanged={} stalls={} recoveries={}",
+            "Organazio: resize HWND={} PID={} result={} monitor_hz={} target_hz={} step_hz={:.1} period_us={} frames={} avg_us={} max_us={} over_budget={} missed_intervals={} waiting={} outstanding={} full_scans={} integrity_queries={} layouts={} requests={} unchanged={} stalls={} recoveries={} gesture={}",
             self.id.hwnd, self.id.pid, result,
             self.monitor_hz, self.target_hz,
             m.frames as f64 / seconds,
@@ -299,7 +499,7 @@ impl ResizeSession {
             m.elapsed_us / u128::from(m.frames.max(1)), m.max_us, m.slow_frames,
             m.missed_intervals, m.waiting_frames, self.pending.targets.len(),
             m.full_scans, m.integrity_queries, m.layouts, m.requests, m.unchanged,
-            m.stalls, m.recoveries
+            m.stalls, m.recoveries, self.trace.borrow().id
         );
         for (id, metrics) in &self.pending.neighbors {
             eprintln!(
@@ -311,6 +511,7 @@ impl ResizeSession {
                 metrics.max_ns / 1000
             );
         }
+        self.trace.borrow_mut().report(self.id);
     }
 
     pub fn layout_at(&mut self, after: Rect) -> GridLayout {
@@ -361,6 +562,154 @@ impl Drop for ResizeSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_keeps_each_neighbors_actual_bounds_before_ready_clears_batch() {
+        let mut session = session(3);
+        let target = Rect {
+            right: 100,
+            bottom: 200,
+            ..Rect::default()
+        };
+        let neighbors = session.order[1..].to_vec();
+        for &id in &neighbors {
+            session.pending.push(id, target, 0);
+        }
+        let mut reads = 0;
+        assert_eq!(
+            session.observe_pending(300_000_000, |id| {
+                reads += 1;
+                Some(if id == neighbors[0] {
+                    target
+                } else {
+                    Rect::default()
+                })
+            }),
+            PendingStatus::Stalled
+        );
+        assert_eq!(reads, 2);
+        {
+            let trace = session.trace.borrow();
+            assert_eq!(trace.last().targets.len(), 2);
+            assert_eq!(trace.last().targets[0].actual, Some(target));
+            assert_eq!(trace.last().targets[1].actual, Some(Rect::default()));
+        }
+        session.stalled();
+        assert_eq!(
+            session.observe_pending(400_000_000, |_| Some(target)),
+            PendingStatus::Ready
+        );
+        assert!(session.pending.targets.is_empty());
+        let trace = session.trace.borrow();
+        assert_eq!(trace.last().event, "late-original-confirmed");
+        assert!(trace
+            .last()
+            .targets
+            .iter()
+            .all(|target_trace| target_trace.actual == Some(target)));
+        assert_eq!(trace.last().targets.len(), 2);
+    }
+
+    #[test]
+    fn characterizes_repeated_same_and_nearby_rejections_in_one_gesture() {
+        for count in [2, 4] {
+            let mut session = session(count);
+            let safe = session.before;
+            let good_cells = session.initial.cells(session.area, GAP);
+            let mut now = 0;
+            for delta in [80, 80, 81] {
+                let failed = Rect {
+                    right: safe.right + delta,
+                    ..safe
+                };
+                submit(&mut session, failed, now);
+                now += 300_000_000;
+                assert_eq!(
+                    acknowledge(&mut session, now, &good_cells),
+                    PendingStatus::Stalled
+                );
+                session.stalled();
+                let logged = session.trace.borrow().events().len();
+                for offset in [1, 2, 1, 0] {
+                    assert_eq!(
+                        acknowledge(&mut session, now + 1, &good_cells),
+                        PendingStatus::Stalled
+                    );
+                    assert!(session
+                        .prepare_recovery(Rect {
+                            right: safe.right + 1 + offset,
+                            ..safe
+                        })
+                        .is_none());
+                }
+                assert_eq!(session.trace.borrow().events().len(), logged);
+                let layout = session.prepare_recovery(safe).unwrap();
+                for (id, cell) in session.neighbor_updates(&good_cells) {
+                    session.pending.push(id, cell, now);
+                }
+                session.submitted(layout, None);
+                assert_eq!(
+                    acknowledge(&mut session, now + 10, &good_cells),
+                    PendingStatus::Ready
+                );
+                assert!(session.resume_if_safe(safe));
+                now += 20;
+            }
+            // Характеристика дефекта: бюджет сбрасывается после каждого восстановления.
+            assert_eq!(session.metrics.stalls, 3);
+            assert_eq!(session.metrics.recoveries, 3);
+            let events = session.trace.borrow().events();
+            for name in [
+                "target-timeout",
+                "recovery-prepared",
+                "recovery-submitted",
+                "recovery-confirmed",
+                "safe-resume",
+            ] {
+                assert_eq!(events.iter().filter(|&&event| event == name).count(), 3);
+            }
+            let (layout, fallback) =
+                session.final_layout(safe, |id| good_cells.get(id.hwnd as usize - 1).copied());
+            assert!(!fallback);
+            assert_eq!(layout, session.initial);
+        }
+    }
+
+    #[test]
+    fn trace_distinguishes_final_fallback_reasons_without_extra_bounds_reads() {
+        let mut pending = session(2);
+        let failed = Rect {
+            right: pending.before.right + 80,
+            ..pending.before
+        };
+        submit(&mut pending, failed, 0);
+        pending.final_layout(failed, |_| {
+            panic!("pending finalization must not query bounds")
+        });
+        assert_eq!(
+            pending.trace.borrow().events().last(),
+            Some(&"final-pending")
+        );
+
+        let mut mismatch = session(2);
+        let mut reads = 0;
+        mismatch.final_layout(mismatch.before, |_| {
+            reads += 1;
+            Some(Rect::default())
+        });
+        assert_eq!(reads, 1);
+        assert_eq!(
+            mismatch.trace.borrow().events().last(),
+            Some(&"final-neighbor-mismatch")
+        );
+        let mut malformed = session(2);
+        malformed.order.push(WindowId { hwnd: 3, pid: 7 });
+        malformed.final_layout(malformed.before, |_| panic!("invalid cell count"));
+        assert_eq!(
+            malformed.trace.borrow().events().last(),
+            Some(&"final-cell-count-mismatch")
+        );
+    }
 
     fn session(count: usize) -> ResizeSession {
         let area = Rect {
@@ -605,6 +954,10 @@ mod tests {
             session.final_layout(failed, |id| good_cells.get(id.hwnd as usize - 1).copied());
         assert!(fallback);
         assert_eq!(finished, good_layout);
+        assert_eq!(
+            session.trace.borrow().events().last(),
+            Some(&"final-unsafe-return")
+        );
         assert!(!session.resume_if_safe(failed));
         assert!(session.resume_if_safe(safe));
         assert!(session.recovery.is_none());
@@ -634,6 +987,10 @@ mod tests {
         assert!(session.resume_if_safe(failed));
         assert_eq!(session.confirmed_layout.cells(session.area, GAP), cells);
         assert_eq!(session.metrics.recoveries, 0);
+        assert_eq!(
+            session.trace.borrow().events(),
+            vec!["target-timeout", "late-original-confirmed"]
+        );
     }
 
     #[test]

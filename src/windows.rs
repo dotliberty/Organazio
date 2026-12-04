@@ -703,12 +703,17 @@ impl State {
         };
         // Начальная раскладка не становится «подтверждённой» только по факту
         // принятия SetWindowPos: соседи должны действительно занимать ячейки.
-        if group
+        if let Some((id, cell, actual)) = group
             .order
             .iter()
             .zip(&cells)
-            .any(|(&id, &cell)| id != window.id && visible_bounds(id) != Some(cell))
+            .filter(|(id, _)| **id != window.id)
+            .find_map(|(&id, &cell)| {
+                let actual = visible_bounds(id);
+                (actual != Some(cell)).then_some((id, cell, actual))
+            })
         {
+            eprintln!("Organazio: resize-not-started active={:?} reason=initial-neighbor-mismatch id={id:?} target={cell:?} actual={actual:?}", window.id);
             return;
         }
         let mut session = ResizeSession::new(
@@ -812,6 +817,7 @@ impl State {
         let Some(after) = visible_bounds(candidate.id) else {
             return false;
         };
+        candidate.observe_input(after);
         let now = candidate.now_ms();
         let full = candidate.validation.needs_full(now);
         if candidate.unchanged_at(after) && !full {
@@ -3084,6 +3090,8 @@ mod distribution;
 mod layers;
 #[path = "windows/resize.rs"]
 mod resize;
+#[path = "windows/resize_trace.rs"]
+mod resize_trace;
 use resize::{PendingStatus, ResizeSession};
 
 mod pacing;
