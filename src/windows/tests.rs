@@ -3,6 +3,190 @@ const CAPTURE_WIDTH: i32 = 1200;
 const CAPTURE_HEIGHT: i32 = 800;
 
 #[test]
+fn boundary_block_follows_participants_across_monitors_until_explicit_retry() {
+    let mut state = State::new();
+    let desktop = Guid::default();
+    let other_desktop = Guid { a: 1, ..desktop };
+    let active = WindowId { hwnd: 1, pid: 7 };
+    let escaped = WindowId { hwnd: 2, pid: 7 };
+    let other = WindowId { hwnd: 3, pid: 7 };
+    state
+        .boundary_blocks
+        .insert((desktop, 10), [active, escaped].into_iter().collect());
+    assert!(state.boundary_blocked(desktop, 10, &[other]));
+    assert!(state.boundary_blocked(desktop, 20, &[escaped, other]));
+    assert!(!state.boundary_blocked(desktop, 20, &[other]));
+    assert!(!state.boundary_blocked(other_desktop, 10, &[escaped]));
+    assert!(!state.boundary_blocked(desktop, 20, &[WindowId { pid: 8, ..escaped }]));
+    assert!(!state.retry_boundary(other_desktop, 10, escaped));
+    assert!(!state.retry_boundary(desktop, 20, other));
+    assert!(state.retry_boundary(desktop, 20, escaped));
+    assert!(!state.boundary_blocked(desktop, 10, &[active]));
+    assert!(!state.boundary_blocked(desktop, 20, &[escaped]));
+}
+
+#[repr(C)]
+struct BoundaryWindowPos {
+    hwnd: Hwnd,
+    after: Hwnd,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    flags: u32,
+}
+
+unsafe extern "system" fn boundary_test_proc(
+    hwnd: Hwnd,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    if message == 0x0046 {
+        // SAFETY: WM_WINDOWPOSCHANGING предоставляет изменяемый WINDOWPOS.
+        let position = unsafe { &mut *(lparam as *mut BoundaryWindowPos) };
+        if position.flags & 0x0001 == 0 {
+            position.width = position.width.max(480);
+            position.height = position.height.max(360);
+        }
+        return 0;
+    }
+    // SAFETY: стандартная обработка сообщения собственного тестового окна.
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+#[test]
+#[ignore = "only own hidden TOOLWINDOW/NOACTIVATE windows; synthetic off-screen work area"]
+fn native_resize_boundary_returns_real_minimum_size_window_without_resizing_or_activation() {
+    struct OwnWindow(WindowId);
+    impl Drop for OwnWindow {
+        fn drop(&mut self) {
+            // SAFETY: уничтожается только собственное тестовое окно.
+            unsafe { DestroyWindow(self.0.handle()) };
+        }
+    }
+    let name = wide("OrganazioBoundaryTest");
+    // SAFETY: регистрация собственного класса и создание скрытых неактивируемых окон.
+    let instance = unsafe { GetModuleHandleW(null()) };
+    let class = WindowClass {
+        style: 0,
+        procedure: boundary_test_proc,
+        class_extra: 0,
+        window_extra: 0,
+        instance,
+        icon: null_mut(),
+        cursor: null_mut(),
+        background: null_mut(),
+        menu: null(),
+        name: name.as_ptr(),
+    };
+    assert_ne!(unsafe { RegisterClassW(&class) }, 0);
+    let area = Rect {
+        left: -30000,
+        top: -30000,
+        right: -28000,
+        bottom: -28800,
+    };
+    let create = || {
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0x08000080,
+                name.as_ptr(),
+                wide("").as_ptr(),
+                0x80000000,
+                area.left,
+                area.top,
+                600,
+                400,
+                null_mut(),
+                null_mut(),
+                instance,
+                null_mut(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        OwnWindow(WindowId {
+            hwnd: hwnd as isize,
+            pid: unsafe { GetCurrentProcessId() },
+        })
+    };
+    let active = create();
+    let neighbor = create();
+    let foreground = unsafe { GetForegroundWindow() };
+    for vertical in [false, true] {
+        let target = if vertical {
+            Rect {
+                left: area.left,
+                top: area.bottom - 32,
+                right: area.left + 600,
+                bottom: area.bottom,
+            }
+        } else {
+            Rect {
+                left: area.right - 32,
+                top: area.top,
+                right: area.right,
+                bottom: area.top + 400,
+            }
+        };
+        let initial = GridLayout::new(2);
+        let cells = initial.cells(area, GAP);
+        let mut session = ResizeSession::new(
+            Observed {
+                id: active.0,
+                monitor: 0,
+                area,
+            },
+            Snapshot {
+                desktop: Guid::default(),
+                windows: Vec::new(),
+                elevated: Vec::new(),
+                inaccessible: Vec::new(),
+            },
+            vec![active.0, neighbor.0],
+            initial,
+            cells[0],
+            cells,
+            None,
+        );
+        let mut frame = access::FrameAccess::new();
+        assert_eq!(
+            position_with_access(neighbor.0, target, &mut frame),
+            Some(true)
+        );
+        let actual = visible_bounds(neighbor.0).unwrap();
+        assert_ne!(
+            contain_translation(area, actual),
+            Containment::Inside,
+            "принятый SetWindowPos не означает принятия размера"
+        );
+        session.pending.push(neighbor.0, target, 0);
+        session.observe_pending(1, visible_bounds);
+        assert!(session.boundary_stop);
+        let mut corrections = 0;
+        session.protect_bounds(1, |id| {
+            corrections += 1;
+            contain_window_with_access(id, area, &mut frame)
+        });
+        assert!(!session.boundary_failed);
+        assert_eq!(
+            session.observe_pending(2, visible_bounds),
+            PendingStatus::Ready
+        );
+        let safe = visible_bounds(neighbor.0).unwrap();
+        assert_eq!(contain_translation(area, safe), Containment::Inside);
+        assert_eq!(
+            (safe.width(), safe.height()),
+            (actual.width(), actual.height())
+        );
+        session.protect_bounds(3, |_| panic!("нет повторной команды"));
+        assert_eq!(corrections, 1);
+        assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+        assert_eq!(unsafe { IsWindowVisible(neighbor.0.handle()) }, 0);
+    }
+}
+
+#[test]
 #[ignore = "read-only snapshot of current desktop; optionally requires ORGANAZIO_TEST_ELEVATED_PID"]
 fn native_access_snapshot_excludes_higher_integrity_from_grid() {
     struct ComGuard;

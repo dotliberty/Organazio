@@ -2,6 +2,7 @@
 use super::resize_trace::{ResizeTrace, TargetTrace, Transition};
 use super::*;
 use crate::model::pacing::{diagnostic_target_hz, FramePacer};
+use crate::model::resize_bounds::{contain_translation, Containment};
 use crate::model::resize_feedback::RecoveryGate;
 use crate::model::ResizeValidation;
 use std::cell::RefCell;
@@ -55,6 +56,7 @@ struct PendingTarget {
     sent_ns: u64,
     confirmed: bool,
     actual: Option<Rect>,
+    corrective: bool,
 }
 
 #[derive(Default)]
@@ -76,6 +78,7 @@ impl PendingBatch {
             sent_ns: now_ns,
             confirmed: false,
             actual: None,
+            corrective: false,
         });
         self.neighbors.entry(id).or_default().requests += 1;
     }
@@ -107,7 +110,7 @@ impl PendingBatch {
             };
             let matches = actual == target.target;
             complete &= matches;
-            if matches && !target.confirmed {
+            if matches && !target.confirmed && !target.corrective {
                 target.confirmed = true;
                 let elapsed = now_ns.saturating_sub(target.sent_ns);
                 let metrics = self.neighbors.entry(target.id).or_default();
@@ -159,6 +162,11 @@ pub(super) struct ResizeSession {
     trace: RefCell<ResizeTrace>,
     pending_status: PendingStatus,
     observed_input: Rect,
+    pub boundary_stop: bool,
+    pub boundary_failed: bool,
+    boundary_attempted: BTreeSet<WindowId>,
+    pub final_submitted: bool,
+    pub final_fallback: bool,
 }
 
 impl ResizeSession {
@@ -201,6 +209,11 @@ impl ResizeSession {
             trace: RefCell::new(ResizeTrace::new()),
             pending_status: PendingStatus::Ready,
             observed_input: before,
+            boundary_stop: false,
+            boundary_failed: false,
+            boundary_attempted: BTreeSet::new(),
+            final_submitted: false,
+            final_fallback: false,
         }
     }
 
@@ -232,7 +245,9 @@ impl ResizeSession {
         now_ns: u64,
         bounds: impl FnMut(WindowId) -> Option<Rect>,
     ) -> PendingStatus {
-        let watched = self.recovery.is_some() || self.pending_status == PendingStatus::Stalled;
+        let watched = self.boundary_stop
+            || self.recovery.is_some()
+            || self.pending_status == PendingStatus::Stalled;
         let previous = self.pending_status;
         let mut targets = Vec::new();
         let status = self.pending.observe(now_ns, bounds, |status, pending| {
@@ -250,6 +265,25 @@ impl ResizeSession {
                     .collect();
             }
         });
+        if !self.boundary_stop
+            && self.pending.targets.iter().any(|target| {
+                target.actual.is_some_and(|actual| {
+                    actual.left < self.area.left
+                        || actual.top < self.area.top
+                        || actual.right > self.area.right
+                        || actual.bottom > self.area.bottom
+                })
+            })
+        {
+            self.boundary_stop = true;
+            self.record_transition(
+                now_ns,
+                "boundary-escaped",
+                "active",
+                "boundary-stop",
+                self.target_trace(),
+            );
+        }
         if status != self.pending_status
             && (matches!(status, PendingStatus::Stalled | PendingStatus::Missing)
                 || (status == PendingStatus::Ready && watched))
@@ -262,6 +296,7 @@ impl ResizeSession {
                     {
                         "recovery-confirmed"
                     }
+                    PendingStatus::Ready if self.boundary_stop => "boundary-return-confirmed",
                     PendingStatus::Ready => "late-original-confirmed",
                     PendingStatus::Stalled => "target-timeout",
                     _ => "target-missing",
@@ -272,7 +307,7 @@ impl ResizeSession {
             );
         }
         self.pending_status = status;
-        if status == PendingStatus::Ready {
+        if status == PendingStatus::Ready && !self.boundary_stop {
             if let Some((layout, promotion, input)) = self.submitted_layout.take() {
                 self.confirmed_layout = layout;
                 self.confirmed_promotion = promotion;
@@ -286,6 +321,109 @@ impl ResizeSession {
         status
     }
 
+    pub fn has_pending(&self) -> bool {
+        !self.pending.targets.is_empty()
+    }
+
+    pub fn pending_status(&self) -> PendingStatus {
+        self.pending_status
+    }
+
+    /// Использует уже наблюдавшиеся границы; callback повторно проверяет ОС перед отправкой.
+    pub fn protect_bounds(
+        &mut self,
+        now_ns: u64,
+        mut correct: impl FnMut(WindowId) -> Option<Rect>,
+    ) {
+        if !self.boundary_stop || self.boundary_failed {
+            return;
+        }
+        let mut sent = false;
+        for target in &mut self.pending.targets {
+            let Some(actual) = target.actual else {
+                self.boundary_failed = true;
+                break;
+            };
+            if target.corrective {
+                if actual != target.target && now_ns.saturating_sub(target.sent_ns) >= 250_000_000 {
+                    self.boundary_failed = true;
+                }
+                continue;
+            }
+            match contain_translation(self.area, actual) {
+                Containment::Inside => {}
+                Containment::CannotFit => self.boundary_failed = true,
+                Containment::Move(_) => {
+                    if !self.boundary_attempted.insert(target.id) {
+                        self.boundary_failed = true;
+                        continue;
+                    }
+                    let Some(safe) = correct(target.id) else {
+                        self.boundary_failed = true;
+                        continue;
+                    };
+                    if contain_translation(self.area, safe) != Containment::Inside {
+                        self.boundary_failed = true;
+                        continue;
+                    }
+                    target.target = safe;
+                    target.sent_ns = now_ns;
+                    target.confirmed = false;
+                    target.corrective = true;
+                    self.pending.since_ns = now_ns;
+                    sent = true;
+                }
+            }
+        }
+        if !sent && self.pending_status == PendingStatus::Stalled {
+            self.boundary_failed = true;
+        }
+        if sent || self.boundary_failed {
+            if sent {
+                self.pending_status = PendingStatus::Waiting;
+            }
+            self.record_transition(
+                now_ns,
+                if self.boundary_failed {
+                    "boundary-return-failed"
+                } else {
+                    "boundary-return-submitted"
+                },
+                "boundary-stop",
+                if self.boundary_failed {
+                    "blocked"
+                } else {
+                    "boundary-return"
+                },
+                self.target_trace(),
+            );
+        }
+    }
+
+    pub fn confirmed(&self) -> GridLayout {
+        self.confirmed_layout.clone()
+    }
+
+    pub fn begin_final(&mut self, fallback: bool) {
+        // Финальная партия заменяет ожидание старой, но не отменяет команды в Windows.
+        self.pending.targets.clear();
+        self.submitted_layout = None;
+        self.recovery = None;
+        self.pending_status = PendingStatus::Ready;
+        self.final_submitted = true;
+        self.final_fallback = fallback;
+    }
+
+    pub fn completion_result(&self) -> &'static str {
+        if self.boundary_stop {
+            "finished-confirmed-boundary-return"
+        } else if self.final_fallback {
+            "finished-confirmed-fallback"
+        } else {
+            "finished"
+        }
+    }
+
     pub fn stalled(&mut self) {
         if self.recovery.is_none() {
             self.recovery = Some(RecoveryGate::new(
@@ -297,6 +435,9 @@ impl ResizeSession {
     }
 
     pub fn prepare_recovery(&mut self, after: Rect) -> Option<GridLayout> {
+        if self.boundary_stop {
+            return None;
+        }
         self.observed_input = after;
         let gate = self.recovery.as_mut()?;
         if !gate.can_recover(after) {
@@ -371,7 +512,9 @@ impl ResizeSession {
         mut bounds: impl FnMut(WindowId) -> Option<Rect>,
     ) -> (GridLayout, bool) {
         self.observed_input = after;
-        let reason = if !self.pending.targets.is_empty() {
+        let reason = if self.boundary_stop {
+            "final-boundary-stop"
+        } else if !self.pending.targets.is_empty() {
             "final-pending"
         } else if !self.resume_if_safe(after) {
             "final-unsafe-return"
@@ -533,6 +676,9 @@ impl ResizeSession {
     }
 
     pub fn neighbor_updates(&self, cells: &[Rect]) -> Vec<(WindowId, Rect)> {
+        if self.boundary_stop {
+            return Vec::new();
+        }
         self.order
             .iter()
             .zip(cells)
@@ -562,6 +708,201 @@ impl Drop for ResizeSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boundary_return_is_size_preserving_once_and_does_not_train_rejected_layout() {
+        for vertical in [false, true] {
+            let mut session = session(2);
+            let id = session.order[1];
+            let confirmed = session.confirmed();
+            let target = if vertical {
+                Rect {
+                    left: 6,
+                    top: 770,
+                    right: 594,
+                    bottom: 794,
+                }
+            } else {
+                Rect {
+                    left: 1170,
+                    top: 6,
+                    right: 1194,
+                    bottom: 794,
+                }
+            };
+            let rejected = if vertical {
+                Rect {
+                    bottom: 1000,
+                    ..target
+                }
+            } else {
+                Rect {
+                    right: 1500,
+                    ..target
+                }
+            };
+            let Containment::Move(safe) = contain_translation(session.area, rejected) else {
+                panic!("тест должен требовать возврат")
+            };
+            session.pending.push(id, target, 0);
+            session.submitted_layout = Some((GridLayout::new(1), None, target));
+            assert_eq!(
+                session.observe_pending(1, |_| Some(rejected)),
+                PendingStatus::Waiting
+            );
+            assert!(session.boundary_stop);
+            let mut corrections = 0;
+            session.protect_bounds(1, |window| {
+                assert_eq!(window, id);
+                corrections += 1;
+                Some(safe)
+            });
+            for now in [2, 50_000_000, 200_000_000] {
+                session.observe_pending(now, |_| Some(rejected));
+                session.protect_bounds(now, |_| panic!("вторая коррекция запрещена"));
+            }
+            assert!(!session.boundary_failed);
+            assert_eq!(
+                session.observe_pending(210_000_000, |_| Some(safe)),
+                PendingStatus::Ready
+            );
+            session.protect_bounds(210_000_000, |_| panic!("уже подтверждено"));
+            assert_eq!(corrections, 1);
+            assert_eq!(session.confirmed(), confirmed);
+            assert!(session.neighbor_updates(&session.preview).is_empty());
+            let (layout, fallback) = session.final_layout(session.before, |_| Some(safe));
+            assert!(fallback);
+            assert_eq!(layout, confirmed);
+            assert_eq!(
+                session.pending.neighbors[&id].confirmed, 0,
+                "коррекция не подтверждает отвергнутый resize"
+            );
+
+            // Даже финальная подстройка не получает второй корректирующей попытки.
+            session.begin_final(true);
+            assert_eq!(
+                session.completion_result(),
+                "finished-confirmed-boundary-return"
+            );
+            session.pending.push(id, target, 220_000_000);
+            session.observe_pending(220_000_001, |_| Some(rejected));
+            session.protect_bounds(220_000_001, |_| panic!("бюджет жеста исчерпан"));
+            assert!(session.boundary_failed);
+        }
+    }
+
+    #[test]
+    fn failed_impossible_or_missing_boundary_return_never_retries() {
+        for outcome in 0..4 {
+            let mut session = session(2);
+            let id = session.order[1];
+            let target = Rect {
+                left: 1170,
+                top: 6,
+                right: 1194,
+                bottom: 794,
+            };
+            let actual = Rect {
+                right: if outcome == 0 { 2500 } else { 1500 },
+                ..target
+            };
+            session.pending.push(id, target, 0);
+            session.observe_pending(1, |_| Some(actual));
+            let area = session.area;
+            session.protect_bounds(1, |_| {
+                if outcome == 0 {
+                    panic!("невозможно вместить")
+                }
+                if outcome == 1 {
+                    None
+                } else {
+                    let Containment::Move(safe) = contain_translation(area, actual) else {
+                        unreachable!()
+                    };
+                    Some(safe)
+                }
+            });
+            if outcome >= 2 {
+                session.observe_pending(300_000_000, |_| {
+                    if outcome == 2 {
+                        Some(actual)
+                    } else {
+                        None
+                    }
+                });
+                session.protect_bounds(300_000_000, |_| panic!("нет повторных отправок"));
+            }
+            assert!(session.boundary_failed);
+            session.protect_bounds(400_000_000, |_| panic!("отказ окончательный"));
+        }
+    }
+
+    #[test]
+    fn boundary_detection_handles_multiple_neighbors_and_never_touches_unrequested_windows() {
+        let mut session = session(4);
+        let ids = session.order[1..3].to_vec();
+        let target = Rect {
+            left: 1170,
+            top: 6,
+            right: 1194,
+            bottom: 394,
+        };
+        let actual = Rect {
+            right: 1400,
+            ..target
+        };
+        for &id in &ids {
+            session.pending.push(id, target, 0);
+        }
+        let mut reads = Vec::new();
+        session.observe_pending(1, |id| {
+            reads.push(id);
+            Some(actual)
+        });
+        assert_eq!(reads, ids);
+        let mut corrected = Vec::new();
+        let area = session.area;
+        session.protect_bounds(1, |id| {
+            corrected.push(id);
+            let Containment::Move(safe) = contain_translation(area, actual) else {
+                unreachable!()
+            };
+            Some(safe)
+        });
+        assert_eq!(corrected, ids);
+        assert_eq!(session.boundary_attempted.len(), 2);
+        assert!(!session.boundary_failed);
+    }
+
+    #[test]
+    fn release_replaces_old_wait_without_accepting_unconfirmed_proportions() {
+        let mut session = session(2);
+        let confirmed = session.confirmed();
+        let failed = Rect {
+            right: session.before.right + 200,
+            ..session.before
+        };
+        submit(&mut session, failed, 0);
+        let (fallback, used_fallback) = session.final_layout(failed, |_| {
+            panic!("незавершённая партия запрещает обучение")
+        });
+        assert!(used_fallback);
+        assert_eq!(fallback, confirmed);
+        session.begin_final(used_fallback);
+        assert!(!session.has_pending());
+        assert!(session.final_submitted);
+        assert_eq!(session.confirmed(), confirmed);
+        assert_eq!(session.completion_result(), "finished-confirmed-fallback");
+        let cells = fallback.cells(session.area, GAP);
+        for (&id, &cell) in session.order.clone().iter().zip(&cells) {
+            session.pending.push(id, cell, 300_000_000);
+        }
+        assert_eq!(
+            acknowledge(&mut session, 300_000_001, &cells),
+            PendingStatus::Ready
+        );
+        assert_eq!(session.confirmed(), confirmed);
+    }
 
     #[test]
     fn trace_keeps_each_neighbors_actual_bounds_before_ready_clears_batch() {

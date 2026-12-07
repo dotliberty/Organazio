@@ -1,4 +1,5 @@
 //! Native coordination. Unsafe boundaries stay in this module and its children.
+use crate::model::resize_bounds::{contain_translation, Containment};
 use crate::model::{
     bounds_match, centered_rect, drag_position, floating_rect, neighbor, popup_rect, reconcile,
     Direction, GridLayout, Rect, StartupGate,
@@ -610,6 +611,8 @@ struct State {
     paused: bool,
     dragging: Option<isize>,
     resize: Option<ResizeSession>,
+    finishing_resize: Option<ResizeSession>,
+    boundary_blocks: BTreeMap<(Guid, isize), BTreeSet<WindowId>>,
     dirty: bool,
     layers: layers::NativeLayers,
     layers_dirty: bool,
@@ -626,6 +629,8 @@ impl State {
             paused: false,
             dragging: None,
             resize: None,
+            finishing_resize: None,
+            boundary_blocks: BTreeMap::new(),
             dirty: true,
             layers: layers::NativeLayers::default(),
             layers_dirty: true,
@@ -638,11 +643,11 @@ impl State {
     }
 
     fn can_begin_resize(&self, current: &Snapshot) -> bool {
-        !self.paused && self.applied.as_ref() == Some(current)
+        !self.paused && self.finishing_resize.is_none() && self.applied.as_ref() == Some(current)
     }
 
     fn layout_verified(&self, desktops: &DesktopManager) -> bool {
-        if self.paused || self.dragging.is_some() || self.dirty {
+        if self.paused || self.dragging.is_some() || self.finishing_resize.is_some() || self.dirty {
             return false;
         }
         let Some(current) = snapshot(desktops) else {
@@ -691,6 +696,9 @@ impl State {
         if self.is_floating(window.id) {
             return;
         }
+        if self.boundary_blocked(current.desktop, window.monitor, &[window.id]) {
+            return;
+        }
         let Some(group) = self.groups.get(&(current.desktop, window.monitor)) else {
             return;
         };
@@ -731,9 +739,99 @@ impl State {
     }
 
     fn cancel_resize(&mut self, reason: &str) {
-        if let Some(session) = self.resize.take() {
+        for session in [self.resize.take(), self.finishing_resize.take()]
+            .into_iter()
+            .flatten()
+        {
+            if session.boundary_stop || session.has_pending() {
+                self.block_resize(&session, reason);
+            }
             session.report(reason);
         }
+    }
+
+    fn boundary_blocked(&self, desktop: Guid, monitor: isize, ids: &[WindowId]) -> bool {
+        self.boundary_blocks
+            .iter()
+            .any(|(&(source_desktop, source_monitor), participants)| {
+                desktop == source_desktop
+                    && (monitor == source_monitor || ids.iter().any(|id| participants.contains(id)))
+            })
+    }
+
+    fn block_resize(&mut self, candidate: &ResizeSession, reason: &str) {
+        self.boundary_blocks
+            .entry((candidate.snapshot.desktop, candidate.monitor))
+            .or_default()
+            .extend(candidate.order.iter().copied());
+        if let Some(group) = self
+            .groups
+            .get_mut(&(candidate.snapshot.desktop, candidate.monitor))
+        {
+            group.layout = candidate.confirmed();
+        }
+        eprintln!(
+            "Organazio: resize-boundary-blocked monitor={} reason={reason}; use Tile to retry",
+            candidate.monitor
+        );
+    }
+
+    fn retry_boundary(&mut self, desktop: Guid, monitor: isize, id: WindowId) -> bool {
+        let old = self.boundary_blocks.len();
+        self.boundary_blocks
+            .retain(|&(source_desktop, source_monitor), ids| {
+                source_desktop != desktop || (source_monitor != monitor && !ids.contains(&id))
+            });
+        self.boundary_blocks.len() != old
+    }
+
+    fn observe_resize(
+        &self,
+        candidate: &mut ResizeSession,
+        desktops: &DesktopManager,
+        frame: &mut access::FrameAccess,
+    ) -> Option<PendingStatus> {
+        let desktop = candidate.snapshot.desktop;
+        if self.paused
+            || desktops.current() != Some(desktop)
+            || monitor_area(candidate.monitor) != Some(candidate.area)
+        {
+            return None;
+        }
+        if !candidate.has_pending() {
+            return Some(candidate.observe_pending(candidate.now_ns(), visible_bounds));
+        }
+        for &id in &candidate.order {
+            if self.is_floating(id)
+                || !id.live()
+                || !observable(id.handle())
+                || !tile_style(id.handle())
+                || unsafe { IsZoomed(id.handle()) } != 0
+                || !frame.can_manage(id)
+                || desktops.contains(id.handle()) != Some(true)
+                || desktops.desktop(id.handle()) != Some(desktop)
+            {
+                return None;
+            }
+        }
+        let now_ns = candidate.now_ns();
+        let status = candidate.observe_pending(now_ns, visible_bounds);
+        if status == PendingStatus::Missing {
+            return None;
+        }
+        let area = candidate.area;
+        let monitor = candidate.monitor;
+        candidate.protect_bounds(now_ns, |id| {
+            if desktops.current() != Some(desktop)
+                || desktops.contains(id.handle()) != Some(true)
+                || desktops.desktop(id.handle()) != Some(desktop)
+                || monitor_area(monitor) != Some(area)
+            {
+                return None;
+            }
+            contain_window_with_access(id, area, frame)
+        });
+        Some(candidate.pending_status())
     }
 
     fn finish_interaction(&mut self, hwnd: isize, desktops: &DesktopManager) {
@@ -741,40 +839,100 @@ impl State {
             return;
         }
         self.dragging = None;
-        let candidate = self.resize.take();
         self.dirty = true;
         self.pending = None;
-        let Some(mut candidate) = candidate else {
+        self.finishing_resize = self.resize.take();
+        self.finish_resize(desktops);
+    }
+
+    fn finish_resize(&mut self, desktops: &DesktopManager) {
+        let Some(mut candidate) = self.finishing_resize.take() else {
             return;
         };
-        if self.paused || !candidate.id.live() || self.is_floating(candidate.id) {
+        let mut frame = access::FrameAccess::new();
+        let Some(status) = self.observe_resize(&mut candidate, desktops, &mut frame) else {
+            // Не продолжать автоматическую раскладку поверх незавершённых команд.
+            if candidate.boundary_stop || candidate.has_pending() {
+                self.block_resize(&candidate, "final-context-or-window-missing");
+            }
+            candidate.report("cancelled-at-end");
+            return;
+        };
+        let stalled_original = status == PendingStatus::Stalled
+            && !candidate.boundary_stop
+            && !candidate.final_submitted;
+        if candidate.boundary_failed || (status == PendingStatus::Stalled && !stalled_original) {
+            self.block_resize(&candidate, "final-target-not-confirmed");
+            candidate.report("finished-boundary-blocked");
+            return;
+        }
+        if candidate.has_pending() && !stalled_original {
+            self.finishing_resize = Some(candidate);
+            return;
+        }
+        candidate.metrics.full_scans += 1;
+        let Some(current) = snapshot_with_access(desktops, &mut frame) else {
+            self.block_resize(&candidate, "final-snapshot-unavailable");
+            candidate.report("finished-boundary-blocked");
+            return;
+        };
+        let Some(group) = self.groups.get_mut(&(current.desktop, candidate.monitor)) else {
+            candidate.report("cancelled-at-end");
+            return;
+        };
+        if !candidate.matches(&current, group) {
+            if candidate.boundary_stop || candidate.final_submitted {
+                self.block_resize(&candidate, "final-context-changed");
+            }
             candidate.report("cancelled-at-end");
             return;
         }
-        let mut frame = access::FrameAccess::new();
-        candidate.metrics.full_scans += 1;
-        let finished = (|| {
-            let current = snapshot_with_access(desktops, &mut frame)?;
-            let group = self.groups.get_mut(&(current.desktop, candidate.monitor))?;
-            if !candidate.matches(&current, group) {
-                return None;
-            }
-            let after = visible_bounds(candidate.id)?;
-            if candidate.observe_pending(candidate.now_ns(), visible_bounds)
-                == PendingStatus::Missing
+        if candidate.final_submitted {
+            candidate.report(candidate.completion_result());
+            return;
+        }
+        let Some(after) = visible_bounds(candidate.id) else {
+            candidate.report("cancelled-at-end");
+            return;
+        };
+        let (layout, fallback) = candidate.final_layout(after, visible_bounds);
+        let cells = layout.cells(candidate.area, GAP);
+        if cells.len() != candidate.order.len() {
+            self.block_resize(&candidate, "final-cell-count-mismatch");
+            candidate.report("finished-boundary-blocked");
+            return;
+        }
+        group.layout = layout;
+        candidate.begin_final(fallback);
+        for (&id, cell) in candidate.order.iter().zip(cells) {
+            if desktops.current() != Some(current.desktop)
+                || desktops.contains(id.handle()) != Some(true)
+                || desktops.desktop(id.handle()) != Some(current.desktop)
+                || monitor_area(candidate.monitor) != Some(candidate.area)
             {
-                return None;
+                self.block_resize(&candidate, "final-context-changed");
+                candidate.report("finished-boundary-blocked");
+                return;
             }
-            let (layout, fallback) = candidate.final_layout(after, visible_bounds);
-            group.layout = layout;
-            Some(fallback)
-        })();
+            match position_with_access(id, cell, &mut frame) {
+                Some(true) => {
+                    let now_ns = candidate.now_ns();
+                    candidate.pending.push(id, cell, now_ns);
+                }
+                Some(false) => {}
+                None => {
+                    self.block_resize(&candidate, "final-command-rejected");
+                    candidate.report("finished-boundary-blocked");
+                    return;
+                }
+            }
+        }
         candidate.metrics.integrity_queries += frame.queries();
-        candidate.report(match finished {
-            Some(false) => "finished",
-            Some(true) => "finished-confirmed-fallback",
-            None => "cancelled-at-end",
-        });
+        if candidate.has_pending() {
+            self.finishing_resize = Some(candidate);
+        } else {
+            candidate.report(candidate.completion_result());
+        }
     }
 
     fn update_resize(&mut self, desktops: &DesktopManager) {
@@ -793,6 +951,9 @@ impl State {
         if keep {
             self.resize = Some(candidate);
         } else {
+            if candidate.boundary_stop || candidate.has_pending() {
+                self.block_resize(&candidate, "resize-context-changed");
+            }
             candidate.report(candidate.cancel_reason);
             self.dirty = true;
         }
@@ -818,13 +979,22 @@ impl State {
             return false;
         };
         candidate.observe_input(after);
+        let mut frame = access::FrameAccess::new();
+        // Наблюдение собственных команд предшествует проверке смены монитора.
+        let Some(pending_status) = self.observe_resize(candidate, desktops, &mut frame) else {
+            return false;
+        };
+        if candidate.boundary_stop {
+            candidate.metrics.integrity_queries += frame.queries();
+            candidate.metrics.waiting_frames += u64::from(candidate.has_pending());
+            return true;
+        }
         let now = candidate.now_ms();
         let full = candidate.validation.needs_full(now);
         if candidate.unchanged_at(after) && !full {
             candidate.metrics.unchanged += 1;
             return true;
         }
-        let mut frame = access::FrameAccess::new();
         let keep = (|| {
             if full {
                 candidate.metrics.full_scans += 1;
@@ -851,32 +1021,31 @@ impl State {
                     }
                 }
             }
-            let recovery_layout =
-                match candidate.observe_pending(candidate.now_ns(), visible_bounds) {
-                    PendingStatus::Missing => {
-                        candidate.cancel_reason = "pending-target-missing";
-                        return false;
-                    }
-                    PendingStatus::Waiting => {
+            let recovery_layout = match pending_status {
+                PendingStatus::Missing => {
+                    candidate.cancel_reason = "pending-target-missing";
+                    return false;
+                }
+                PendingStatus::Waiting => {
+                    candidate.metrics.waiting_frames += 1;
+                    return true;
+                }
+                PendingStatus::Stalled => {
+                    candidate.stalled();
+                    let Some(layout) = candidate.prepare_recovery(after) else {
+                        candidate.metrics.waiting_frames += 1;
+                        return true;
+                    };
+                    Some(layout)
+                }
+                PendingStatus::Ready => {
+                    if !candidate.resume_if_safe(after) {
                         candidate.metrics.waiting_frames += 1;
                         return true;
                     }
-                    PendingStatus::Stalled => {
-                        candidate.stalled();
-                        let Some(layout) = candidate.prepare_recovery(after) else {
-                            candidate.metrics.waiting_frames += 1;
-                            return true;
-                        };
-                        Some(layout)
-                    }
-                    PendingStatus::Ready => {
-                        if !candidate.resume_if_safe(after) {
-                            candidate.metrics.waiting_frames += 1;
-                            return true;
-                        }
-                        None
-                    }
-                };
+                    None
+                }
+            };
             let recovering = recovery_layout.is_some();
             if !recovering && candidate.last_bounds == Some(after) {
                 candidate.metrics.unchanged += 1;
@@ -914,6 +1083,12 @@ impl State {
     }
 
     fn refresh(&mut self, desktops: &DesktopManager) {
+        if self.finishing_resize.is_some() {
+            self.finish_resize(desktops);
+            if self.finishing_resize.is_some() {
+                return;
+            }
+        }
         if let Some(hwnd) = self.dragging {
             // SAFETY: check whether the window being dragged still exists.
             if unsafe { IsWindow(hwnd as Hwnd) } == 0 {
@@ -962,6 +1137,10 @@ impl State {
             }
         }
         // Preserve other desktops' order without accumulating dead handles.
+        self.boundary_blocks.retain(|_, ids| {
+            ids.retain(|id| id.live());
+            !ids.is_empty()
+        });
         self.groups.retain(|_, group| group.retain(|id| id.live()));
         let mut groups: BTreeMap<isize, (Rect, Vec<WindowId>)> = BTreeMap::new();
         for window in &current.windows {
@@ -975,10 +1154,15 @@ impl State {
         }
         // Remove stale groups only on the current desktop.
         self.groups.retain(|&(desktop, monitor), _| {
-            desktop != current.desktop || groups.contains_key(&monitor)
+            desktop != current.desktop
+                || groups.contains_key(&monitor)
+                || self.boundary_blocks.contains_key(&(desktop, monitor))
         });
         let mut success = true;
         for (&monitor, (area, observed)) in &groups {
+            if self.boundary_blocked(current.desktop, monitor, observed) {
+                continue;
+            }
             let group = self.groups.entry((current.desktop, monitor)).or_default();
             group.reconcile(observed);
             let cells = group.layout.cells(*area, GAP);
@@ -1025,13 +1209,29 @@ impl State {
             self.pending = None;
             return;
         }
-        if self.paused || self.dragging.is_some() {
+        if self.paused || self.dragging.is_some() || self.finishing_resize.is_some() {
             return;
         }
         // Commands must not use a previous desktop's cached state.
         let Some(current) = snapshot(desktops) else {
             return;
         };
+        // Tile остаётся доступен при блокировке, даже когда applied уже не совпадает.
+        if matches!(action, Action::Tile) {
+            let foreground = unsafe { GetForegroundWindow() };
+            if let Some(window) = current
+                .windows
+                .iter()
+                .find(|window| window.id.handle() == foreground && access::can_manage(window.id))
+            {
+                if self.retry_boundary(current.desktop, window.monitor, window.id) {
+                    self.dirty = true;
+                    self.pending = None;
+                    eprintln!("Organazio: resize-boundary-retry requested by Tile");
+                    return;
+                }
+            }
+        }
         if self.applied.as_ref() != Some(&current) || self.pending.as_ref() != Some(&current) {
             self.dirty = true;
             return;
@@ -1073,6 +1273,9 @@ impl State {
         let Some(window) = current.windows.iter().find(|w| w.id.handle() == foreground) else {
             return;
         };
+        if self.boundary_blocked(current.desktop, window.monitor, &[window.id]) {
+            return;
+        }
         if matches!(action, Action::ToggleFloating | Action::Tile) {
             if self.floating.remove(&window.id) {
                 // Слой назначит общая политика; возвращается только участие в геометрии.
@@ -1165,6 +1368,48 @@ fn visible_bounds(id: WindowId) -> Option<Rect> {
 
 fn position(id: WindowId, cell: Rect) -> bool {
     position_with_access(id, cell, &mut access::FrameAccess::new()).is_some()
+}
+
+/// Возврат фактического окна без попытки повторно навязать отвергнутый размер.
+fn contain_window_with_access(
+    id: WindowId,
+    area: Rect,
+    frame: &mut access::FrameAccess,
+) -> Option<Rect> {
+    if !frame.can_manage(id) {
+        return None;
+    }
+    // SAFETY: HWND+PID и доступ проверены; изменяется только позиция.
+    unsafe {
+        if IsIconic(id.handle()) != 0 || IsZoomed(id.handle()) != 0 {
+            return None;
+        }
+        let visible = visible_bounds(id)?;
+        let safe = match contain_translation(area, visible) {
+            Containment::Inside => return Some(visible),
+            Containment::CannotFit => return None,
+            Containment::Move(safe) => safe,
+        };
+        let mut outer = Rect::default();
+        if GetWindowRect(id.handle(), &mut outer) == 0 {
+            return None;
+        }
+        let x =
+            i32::try_from(i64::from(safe.left) + i64::from(outer.left) - i64::from(visible.left))
+                .ok()?;
+        let y = i32::try_from(i64::from(safe.top) + i64::from(outer.top) - i64::from(visible.top))
+            .ok()?;
+        (SetWindowPos(
+            id.handle(),
+            null_mut(),
+            x,
+            y,
+            0,
+            0,
+            0x0001 | 0x0010 | 0x0200 | 0x4000 | 0x0004,
+        ) != 0)
+            .then_some(safe)
+    }
 }
 
 /// Some(false) — размеры уже совпали, Some(true) — команда принята, None — отказ.
@@ -2924,6 +3169,10 @@ pub fn run() -> Result<(), String> {
         frame_timer.high_resolution
     );
     loop {
+        // Завершение ожидаемых команд обслуживается и сообщениями, без горячего таймера.
+        if state.finishing_resize.is_some() {
+            state.finish_resize(&desktops);
+        }
         // Частый путь не обслуживает тени/панель/слои. Просроченные кадры не догоняются.
         if state
             .resize

@@ -1,6 +1,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 pub mod pacing;
+pub mod resize_bounds;
 pub mod resize_feedback;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
