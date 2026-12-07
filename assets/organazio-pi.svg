@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>Organazio — PI Edition</title>
+  <desc>Оригинальный знак: незамкнутая плитка, π и отдельное свободное место MagicPlace.</desc>
+  <rect x="28" y="28" width="456" height="456" rx="112" fill="#141820"/>
+  <path d="M116 132H328M116 132V380H242" fill="none" stroke="#92E6B5" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M178 208H370M222 212V326M326 212V304Q326 330 350 330" fill="none" stroke="#F0F4FA" stroke-width="26" stroke-linecap="round"/>
+  <rect x="298" y="366" width="82" height="48" rx="14" fill="#92E6B5"/>
+  <circle cx="394" cy="132" r="13" fill="#92E6B5"/>
+</svg>

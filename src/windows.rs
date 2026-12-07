@@ -618,6 +618,7 @@ struct State {
     layers: layers::NativeLayers,
     layers_dirty: bool,
     diagnostic_hz: Option<u32>,
+    magic: magic_place::MagicPlaces,
 }
 
 impl State {
@@ -636,6 +637,7 @@ impl State {
             layers: layers::NativeLayers::default(),
             layers_dirty: true,
             diagnostic_hz: None,
+            magic: magic_place::MagicPlaces::default(),
         }
     }
 
@@ -657,7 +659,11 @@ impl State {
         if self.applied.as_ref() != Some(&current) || self.pending.as_ref() != Some(&current) {
             return false;
         }
-        for window in current.windows.iter().filter(|w| !self.is_floating(w.id)) {
+        for window in current
+            .windows
+            .iter()
+            .filter(|w| !self.is_floating(w.id) && !self.magic.excludes(w.id))
+        {
             let Some(group) = self.groups.get(&(current.desktop, window.monitor)) else {
                 return false;
             };
@@ -665,9 +671,10 @@ impl State {
                 return false;
             };
             let cells = group.layout.cells(window.area, GAP);
-            let Some(&expected) = cells.get(index) else {
+            let Some(&cell) = cells.get(index) else {
                 return false;
             };
+            let expected = self.magic.target(window.id, cell);
             let Some(actual) = visible_bounds(window.id) else {
                 return false;
             };
@@ -700,6 +707,9 @@ impl State {
         let Some(interaction_before) = visible_bounds(window.id) else {
             return;
         };
+        if self.magic_begin(window, &current, interaction_before) {
+            return;
+        }
         let Some(group) = self.groups.get(&(current.desktop, window.monitor)) else {
             return;
         };
@@ -740,6 +750,7 @@ impl State {
     }
 
     fn cancel_resize(&mut self, reason: &str) {
+        self.magic.cancel_gesture();
         for session in [self.resize.take(), self.finishing_resize.take()]
             .into_iter()
             .flatten()
@@ -931,6 +942,12 @@ impl State {
         self.dragging = None;
         self.dirty = true;
         self.pending = None;
+        if self.magic_finish(hwnd, desktops) {
+            if let Some(session) = self.resize.take() {
+                session.report("finished-magic-place");
+            }
+            return;
+        }
         self.finishing_resize = self.resize.take();
         self.finish_resize(desktops);
     }
@@ -1052,6 +1069,11 @@ impl State {
         let Some(mut candidate) = self.resize.take() else {
             return;
         };
+        if self.magic_intercept(&candidate, desktops) {
+            candidate.pacer.complete(candidate.now_ns(), 0);
+            self.resize = Some(candidate);
+            return;
+        }
         let started = Instant::now();
         let budget = candidate.pacer.period_ns();
         let profile = ProfileStep::default();
@@ -1372,7 +1394,7 @@ impl State {
         self.groups.retain(|_, group| group.retain(|id| id.live()));
         let mut groups: BTreeMap<isize, (Rect, Vec<WindowId>)> = BTreeMap::new();
         for window in &current.windows {
-            if !self.is_floating(window.id) {
+            if !self.is_floating(window.id) && !self.magic.excludes(window.id) {
                 groups
                     .entry(window.monitor)
                     .or_insert_with(|| (window.area, Vec::new()))
@@ -1399,6 +1421,7 @@ impl State {
                 continue;
             }
             for (&id, cell) in group.order.iter().zip(cells) {
+                let cell = self.magic.target(id, cell);
                 if desktops.current() != Some(current.desktop)
                     || desktops.contains(id.handle()) != Some(true)
                 {
@@ -1447,6 +1470,11 @@ impl State {
         // Tile остаётся доступен при блокировке, даже когда applied уже не совпадает.
         if matches!(action, Action::Tile) {
             let foreground = unsafe { GetForegroundWindow() };
+            if self.magic.release_window(foreground as isize) {
+                self.dirty = true;
+                self.pending = None;
+                return;
+            }
             if let Some(window) = current
                 .windows
                 .iter()
@@ -1896,7 +1924,7 @@ unsafe fn draw_wordmark(item: &DrawItem, theme: &PanelTheme) {
         }
         FillRect(item.dc, &item.rect, theme.surface());
         let dpi = GetDpiForWindow(item.hwnd).max(96) as i32;
-        let columns = WORDMARK.len() as i32 * 5 - 1;
+        let columns = (WORDMARK.len() as i32 + 1) * 5 - 1;
         let stroke = (dpi / 96).max(1);
         let cx = (7 * dpi / 96)
             .min((item.rect.width() - 2 * stroke) / columns)
@@ -1908,7 +1936,11 @@ unsafe fn draw_wordmark(item: &DrawItem, theme: &PanelTheme) {
         let top = item.rect.top + (item.rect.height() - 7 * cy) / 2;
         for (outline, color) in [(0, theme.colors.get().text)] {
             SetDCBrushColor(item.dc, color);
-            for (index, glyph) in WORDMARK.iter().enumerate() {
+            for (index, glyph) in WORDMARK
+                .iter()
+                .chain(std::iter::once(&crate::theme::PI_MARK))
+                .enumerate()
+            {
                 for (row, bits) in glyph.iter().enumerate() {
                     for column in 0..4 {
                         if bits & (1 << (3 - column)) == 0 {
@@ -3459,6 +3491,9 @@ pub fn run() -> Result<(), String> {
         if panel.handle_pointer(&msg) {
             continue;
         }
+        if state.magic_message(&msg, &desktops) {
+            continue;
+        }
         if panel.dismiss_key(&msg, &desktops, state.paused) {
             continue;
         }
@@ -3565,6 +3600,7 @@ pub fn run() -> Result<(), String> {
                 }
             }
             WM_TIMER if msg.hwnd.is_null() && msg.wparam == resources.timer => {
+                state.magic_service(&desktops);
                 state.refresh(&desktops);
                 panel.refresh_shadow();
                 if !startup.hwnd.is_null() {
@@ -3606,6 +3642,10 @@ mod access;
 mod distribution;
 #[path = "windows/layers.rs"]
 mod layers;
+#[path = "windows/magic_apps.rs"]
+mod magic_apps;
+#[path = "windows/magic_place.rs"]
+mod magic_place;
 #[path = "windows/resize.rs"]
 mod resize;
 mod resize_active;

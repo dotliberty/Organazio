@@ -14,6 +14,9 @@ pub const WORDMARK: [[u8; 7]; 9] = [
     [0, 15, 9, 9, 9, 15, 0],  // o
 ];
 
+/// Дополнительный знак выбранного выпуска 1.3.14 PI Edition.
+pub const PI_MARK: [u8; 7] = [0, 15, 10, 10, 10, 11, 0];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Theme {
     Light,
