@@ -170,6 +170,8 @@ pub(super) struct ResizeSession {
     boundary_attempted: BTreeSet<WindowId>,
     boundary_input: Option<Rect>,
     boundary_restoring: bool,
+    intermediate_layout: Option<(GridLayout, Option<Rect>)>,
+    final_stage: Option<(GridLayout, bool)>,
     boundary_tightened: bool,
     boundary_rebase: bool,
     rollback_pending: bool,
@@ -228,6 +230,8 @@ impl ResizeSession {
             boundary_attempted: BTreeSet::new(),
             boundary_input: None,
             boundary_restoring: false,
+            intermediate_layout: None,
+            final_stage: None,
             boundary_tightened: false,
             boundary_rebase: false,
             rollback_pending: false,
@@ -311,6 +315,7 @@ impl ResizeSession {
                 self.target_trace(),
             );
         }
+        let intermediate = self.intermediate_layout.is_some() || self.final_stage.is_some();
         if status != self.pending_status
             && (matches!(status, PendingStatus::Stalled | PendingStatus::Missing)
                 || (status == PendingStatus::Ready && watched))
@@ -318,6 +323,7 @@ impl ResizeSession {
             self.record_transition(
                 now_ns,
                 match status {
+                    PendingStatus::Ready if intermediate => "intermediate-confirmed",
                     PendingStatus::Ready if self.boundary_restoring => "boundary-grid-restored",
                     PendingStatus::Ready
                         if self.recovery.as_ref().is_some_and(RecoveryGate::attempted) =>
@@ -335,11 +341,11 @@ impl ResizeSession {
             );
         }
         self.pending_status = status;
-        if status == PendingStatus::Ready && self.rollback_pending {
+        if status == PendingStatus::Ready && self.rollback_pending && !intermediate {
             self.rollback_pending = false;
             self.rebase_windows.clear();
         }
-        if status == PendingStatus::Ready && self.boundary_restoring {
+        if status == PendingStatus::Ready && self.boundary_restoring && !intermediate {
             self.boundary_stop = false;
             self.boundary_restoring = false;
             self.recovery = None;
@@ -524,6 +530,7 @@ impl ResizeSession {
     }
 
     pub fn begin_final(&mut self, fallback: bool) {
+        self.intermediate_layout = None;
         if self.boundary_rebase {
             self.rollback_pending = true;
         }
@@ -574,7 +581,7 @@ impl ResizeSession {
                 .is_some_and(|gate| gate.can_recover(after))
                 || (self.boundary_input == Some(self.confirmed_input)
                     && after == self.confirmed_input);
-            if !returned {
+            if !returned && !self.boundary_rebase {
                 return None;
             }
             if self.boundary_rebase {
@@ -595,6 +602,7 @@ impl ResizeSession {
                 gate.mark_attempted();
             }
             self.boundary_restoring = true;
+            self.intermediate_layout = None;
             self.submitted_layout = None;
             self.promotion = self.confirmed_promotion;
             self.preview.clear();
@@ -613,6 +621,7 @@ impl ResizeSession {
             return None;
         }
         gate.mark_attempted();
+        self.intermediate_layout = None;
         self.record_transition(
             self.now_ns(),
             "recovery-prepared",
@@ -679,11 +688,56 @@ impl ResizeSession {
         }
     }
 
+    pub fn submitted_intermediate(&mut self, layout: GridLayout, after: Option<Rect>) {
+        self.last_bounds = after;
+        self.preview.clear();
+        self.submitted_layout = None;
+        self.intermediate_layout = Some((layout, after));
+        self.pending_status = PendingStatus::Waiting;
+        self.record_transition(
+            self.now_ns(),
+            "intermediate-submitted",
+            "active",
+            "waiting",
+            self.target_trace(),
+        );
+    }
+
+    pub fn take_intermediate(&mut self) -> Option<(GridLayout, Option<Rect>)> {
+        if self.has_pending() || self.boundary_rebase || self.boundary_failed {
+            return None;
+        }
+        self.intermediate_layout.take()
+    }
+
+    pub fn stage_final(&mut self, layout: GridLayout, fallback: bool) {
+        self.final_submitted = false;
+        self.final_stage = Some((layout, fallback));
+        self.record_transition(
+            self.now_ns(),
+            "final-intermediate-submitted",
+            "final",
+            "waiting",
+            self.target_trace(),
+        );
+    }
+
+    pub fn can_replace_final_wait(&self, status: PendingStatus) -> bool {
+        self.needs_rebase()
+            || (status == PendingStatus::Stalled
+                && !self.boundary_stop
+                && self.final_stage.is_none()
+                && !self.final_submitted)
+    }
+
     pub fn final_layout(
         &mut self,
         after: Rect,
         mut bounds: impl FnMut(WindowId) -> Option<Rect>,
     ) -> (GridLayout, bool) {
+        if let Some(staged) = self.final_stage.take() {
+            return staged;
+        }
         self.observed_input = after;
         let reason = if self.boundary_stop {
             "final-boundary-stop"
@@ -987,16 +1041,10 @@ mod tests {
     }
 
     #[test]
-    fn rebase_waits_for_safe_input_sends_once_and_failed_baseline_cannot_loop() {
+    fn rebase_does_not_wait_for_mouse_sends_once_and_failed_baseline_cannot_loop() {
         let (mut candidate, safe, good, unsafe_input, outside) = repeated_boundary();
         assert!(candidate.needs_rebase());
-        for now in [10, 300_000_000, 600_000_000] {
-            candidate.observe_pending(now, |_| Some(outside));
-            candidate.protect_bounds(now, |_| panic!("нет второй translation"));
-            assert!(!candidate.boundary_failed);
-            assert!(candidate.prepare_recovery(unsafe_input).is_none());
-        }
-        let restore = candidate.prepare_recovery(safe).unwrap();
+        let restore = candidate.prepare_recovery(unsafe_input).unwrap();
         assert!(!candidate.needs_rebase());
         assert!(candidate.prepare_recovery(safe).is_none());
         for (id, cell) in candidate.neighbor_updates(&good) {
@@ -1011,6 +1059,61 @@ mod tests {
         assert!(candidate.blocks_on_cancel());
         assert!(candidate.prepare_recovery(safe).is_none());
         assert_eq!(candidate.boundary_attempted.len(), 1);
+    }
+
+    #[test]
+    fn intermediate_ack_is_not_a_confirmed_grid_or_completed_rollback() {
+        let (mut candidate, _, good, unsafe_input, _) = repeated_boundary();
+        let restore = candidate.prepare_recovery(unsafe_input).unwrap();
+        let original = candidate.confirmed().cells(candidate.area, GAP);
+        let id = candidate.order[1];
+        let step = Rect {
+            right: good[1].right - 10,
+            ..good[1]
+        };
+        candidate.pending.push(id, step, 10);
+        candidate.submitted_intermediate(restore, None);
+        assert!(candidate.take_intermediate().is_none());
+        candidate.observe_pending(11, |_| Some(step));
+        assert!(candidate.boundary_stop);
+        assert!(candidate.rollback_pending);
+        assert_eq!(candidate.confirmed().cells(candidate.area, GAP), original);
+        let (layout, input) = candidate.take_intermediate().unwrap();
+        assert!(input.is_none());
+        assert!(!candidate.neighbor_updates(&good).is_empty());
+        for (id, cell) in candidate.neighbor_updates(&good) {
+            candidate.pending.push(id, cell, 12);
+        }
+        candidate.submitted(layout, input);
+        acknowledge(&mut candidate, 13, &good);
+        assert!(!candidate.boundary_stop);
+        assert!(!candidate.rollback_pending);
+    }
+
+    #[test]
+    fn release_between_stages_keeps_exact_final_layout_until_full_ack() {
+        let mut candidate = session(2);
+        let layout = candidate.layout_at(Rect {
+            right: candidate.before.right + 30,
+            ..candidate.before
+        });
+        let cells = layout.cells(candidate.area, GAP);
+        candidate.begin_final(false);
+        candidate.pending.push(candidate.order[1], cells[1], 10);
+        candidate.stage_final(layout, false);
+        assert!(!candidate.final_submitted);
+        assert!(
+            !candidate.can_replace_final_wait(PendingStatus::Stalled),
+            "отказ промежуточного финала не разрешает бесконечные повторы"
+        );
+        acknowledge(&mut candidate, 11, &cells);
+        assert!(!candidate.final_submitted);
+        let (layout, fallback) =
+            candidate.final_layout(candidate.before, |_| panic!("сохранена конечная цель"));
+        assert_eq!(layout.cells(candidate.area, GAP), cells);
+        assert!(!fallback);
+        candidate.begin_final(fallback);
+        assert!(candidate.final_submitted);
     }
 
     #[test]

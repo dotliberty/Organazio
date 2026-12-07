@@ -402,6 +402,49 @@ fn native_resize_boundary_restores_and_continues_on_both_axes_without_activation
             None,
         );
         assert_ne!(next.layout_at(failed).cells(area, GAP), session.preview);
+        // Guard проверяется на реальном собственном HWND: отказ размера не переносит его к краю.
+        BOUNDARY_DYNAMIC_HWND.store(0, Ordering::Release);
+        let current = Rect {
+            left: area.left + GAP,
+            top: area.top + GAP,
+            right: area.left + GAP + 1000,
+            bottom: area.top + GAP + 800,
+        };
+        assert!(position_with_access(neighbor.0, current, &mut frame).is_some());
+        for accepted in [false, true] {
+            assert!(position_with_access(neighbor.0, current, &mut frame).is_some());
+            let mut target = current;
+            if vertical {
+                target.bottom = area.bottom - GAP;
+                target.top = target.bottom - if accepted { 400 } else { 200 };
+            } else {
+                target.right = area.right - GAP;
+                target.left = target.right - if accepted { 500 } else { 300 };
+            }
+            let (sent, step) =
+                position_resize_with_access(neighbor.0, target, area, &mut frame).unwrap();
+            assert!(sent);
+            assert_ne!(step, target);
+            let actual = visible_bounds(neighbor.0).unwrap();
+            assert_eq!(
+                crate::model::resize_bounds::contain_translation(area, actual),
+                Containment::Inside
+            );
+            if accepted {
+                assert_eq!(actual, step);
+                let (_, final_step) =
+                    position_resize_with_access(neighbor.0, target, area, &mut frame).unwrap();
+                assert_eq!(final_step, target);
+                assert_eq!(visible_bounds(neighbor.0), Some(target));
+            } else {
+                assert_ne!(actual, step);
+                session.pending.push(neighbor.0, step, 0);
+                assert_eq!(
+                    session.observe_pending(300_000_000, visible_bounds),
+                    PendingStatus::Stalled
+                );
+            }
+        }
         assert_eq!(unsafe { GetForegroundWindow() }, foreground);
         assert_eq!(unsafe { IsWindowVisible(neighbor.0.handle()) }, 0);
     }

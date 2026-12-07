@@ -8,6 +8,40 @@ pub enum Containment {
     CannotFit,
 }
 
+/// Не переносить ещё не подтверждённое сжатие к внешнему краю.
+pub fn guarded_resize_step(area: Rect, current: Rect, target: Rect) -> Option<Rect> {
+    let dimensions = |r: Rect| {
+        [
+            i64::from(r.right) - i64::from(r.left),
+            i64::from(r.bottom) - i64::from(r.top),
+        ]
+    };
+    if dimensions(current)
+        .into_iter()
+        .chain(dimensions(target))
+        .any(|size| size <= 0 || size > i64::from(i32::MAX))
+        || contain_translation(area, target) != Containment::Inside
+    {
+        return None;
+    }
+    let fits = i64::from(target.left) + i64::from(current.width().max(target.width()))
+        <= i64::from(area.right)
+        && i64::from(target.top) + i64::from(current.height().max(target.height()))
+            <= i64::from(area.bottom);
+    if fits {
+        return Some(target);
+    }
+    if contain_translation(area, current) != Containment::Inside {
+        return None;
+    }
+    let step = Rect {
+        right: current.left + current.width().min(target.width()),
+        bottom: current.top + current.height().min(target.height()),
+        ..current
+    };
+    (step != current).then_some(step)
+}
+
 /// Консервативная память неподтверждённой области только на текущий жест.
 #[derive(Default)]
 pub struct ResizeLimit {
@@ -80,6 +114,52 @@ pub fn contain_translation(area: Rect, actual: Rect) -> Containment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn risky_shrink_is_confirmed_before_translation_on_both_axes() {
+        let area = Rect {
+            left: -1000,
+            top: -800,
+            right: 0,
+            bottom: 0,
+        };
+        let current = Rect {
+            left: -1000,
+            top: -800,
+            right: -200,
+            bottom: -200,
+        };
+        for target in [
+            Rect {
+                left: -400,
+                right: 0,
+                ..current
+            },
+            Rect {
+                top: -300,
+                bottom: 0,
+                ..current
+            },
+            Rect {
+                left: -400,
+                top: -300,
+                right: 0,
+                bottom: 0,
+            },
+        ] {
+            let step = guarded_resize_step(area, current, target).unwrap();
+            assert_ne!(step, target);
+            assert_eq!(step.left, current.left);
+            assert_eq!(step.top, current.top);
+            assert_eq!(contain_translation(area, step), Containment::Inside);
+            // Приложение может отвергнуть размер, но старое положение не выносит его наружу.
+            assert_eq!(contain_translation(area, current), Containment::Inside);
+            assert_eq!(guarded_resize_step(area, step, target), Some(target));
+            assert_eq!(guarded_resize_step(area, current, target), Some(step));
+        }
+        let outside = Rect { right: 1, ..area };
+        assert!(guarded_resize_step(area, current, outside).is_none());
+    }
 
     #[test]
     fn gesture_limit_mirrors_all_edges_remembers_nearby_rejections_and_resets() {

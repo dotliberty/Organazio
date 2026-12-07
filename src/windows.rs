@@ -925,10 +925,7 @@ impl State {
             self.finishing_resize = Some(candidate);
             return;
         }
-        let stalled_original = candidate.needs_rebase()
-            || (status == PendingStatus::Stalled
-                && !candidate.boundary_stop
-                && !candidate.final_submitted);
+        let stalled_original = candidate.can_replace_final_wait(status);
         if candidate.boundary_failed || (status == PendingStatus::Stalled && !stalled_original) {
             self.block_resize(&candidate, "final-target-not-confirmed");
             candidate.report("finished-boundary-blocked");
@@ -968,8 +965,9 @@ impl State {
             candidate.report("finished-boundary-blocked");
             return;
         }
-        group.layout = layout;
+        group.layout = layout.clone();
         candidate.begin_final(fallback);
+        let mut intermediate = false;
         for (&id, cell) in candidate.order.iter().zip(cells) {
             if desktops.current() != Some(current.desktop)
                 || desktops.contains(id.handle()) != Some(true)
@@ -979,18 +977,22 @@ impl State {
                 self.retire_resize(candidate, "final-context-changed-before-command");
                 return;
             }
-            match position_with_access(id, cell, &mut frame) {
-                Some(true) => {
+            match position_resize_with_access(id, cell, candidate.area, &mut frame) {
+                Some((true, step)) => {
+                    intermediate |= step != cell;
                     let now_ns = candidate.now_ns();
-                    candidate.pending.push(id, cell, now_ns);
+                    candidate.pending.push(id, step, now_ns);
                 }
-                Some(false) => {}
+                Some((false, _)) => {}
                 None => {
                     self.block_resize(&candidate, "final-command-rejected");
                     candidate.report("finished-boundary-blocked");
                     return;
                 }
             }
+        }
+        if intermediate {
+            candidate.stage_final(layout, fallback);
         }
         candidate.metrics.integrity_queries += frame.queries();
         if candidate.has_pending() {
@@ -1136,7 +1138,10 @@ impl State {
                     }
                 }
             }
-            let recovery_layout = if candidate.boundary_stop {
+            let staged = candidate.take_intermediate();
+            let recovery_layout = if let Some((layout, _)) = &staged {
+                Some(layout.clone())
+            } else if candidate.boundary_stop {
                 let Some(layout) = candidate.prepare_recovery(after) else {
                     candidate.metrics.waiting_frames += 1;
                     return true;
@@ -1186,6 +1191,7 @@ impl State {
             let updates = candidate.neighbor_updates(&cells);
             profile.planned.set(updates.len());
             drop(geometry_scope);
+            let mut intermediate = false;
             for (id, cell) in updates {
                 let pre_send_scope = profile.scope(Stage::PreSend);
                 if desktops.current() != Some(desktop)
@@ -1199,13 +1205,14 @@ impl State {
                 let sent_ns = candidate.now_ns();
                 let positioned = {
                     let _scope = profile.scope(Stage::Position);
-                    position_with_access(id, cell, &mut frame)
+                    position_resize_with_access(id, cell, candidate.area, &mut frame)
                 };
                 match positioned {
-                    Some(sent) => {
+                    Some((sent, step)) => {
+                        intermediate |= step != cell;
                         candidate.metrics.requests += u64::from(sent);
                         if sent {
-                            candidate.pending.push(id, cell, sent_ns);
+                            candidate.pending.push(id, step, sent_ns);
                         }
                     }
                     None => {
@@ -1215,7 +1222,12 @@ impl State {
                 }
             }
             let _scope = profile.scope(Stage::Geometry);
-            candidate.submitted(layout, (!recovering).then_some(after));
+            let input = staged.map_or_else(|| (!recovering).then_some(after), |(_, input)| input);
+            if intermediate {
+                candidate.submitted_intermediate(layout, input);
+            } else {
+                candidate.submitted(layout, input);
+            }
             true
         })();
         candidate.metrics.integrity_queries += frame.queries();
@@ -1554,6 +1566,24 @@ fn contain_window_with_access(
 
 /// Some(false) — размеры уже совпали, Some(true) — команда принята, None — отказ.
 fn position_with_access(id: WindowId, cell: Rect, frame: &mut access::FrameAccess) -> Option<bool> {
+    position_command(id, cell, None, frame).map(|(sent, _)| sent)
+}
+
+fn position_resize_with_access(
+    id: WindowId,
+    cell: Rect,
+    area: Rect,
+    frame: &mut access::FrameAccess,
+) -> Option<(bool, Rect)> {
+    position_command(id, cell, Some(area), frame)
+}
+
+fn position_command(
+    id: WindowId,
+    cell: Rect,
+    area: Option<Rect>,
+    frame: &mut access::FrameAccess,
+) -> Option<(bool, Rect)> {
     if !frame.can_manage(id) {
         return None;
     }
@@ -1567,8 +1597,12 @@ fn position_with_access(id: WindowId, cell: Rect, frame: &mut access::FrameAcces
         if GetWindowRect(id.handle(), &mut outer) == 0 {
             return None;
         }
+        let cell = match area {
+            Some(area) => crate::model::resize_bounds::guarded_resize_step(area, visible, cell)?,
+            None => cell,
+        };
         if visible == cell {
-            return Some(false);
+            return Some((false, cell));
         }
         // DWM bounds exclude the invisible border; SetWindowPos includes it.
         let target = Rect {
@@ -1587,7 +1621,7 @@ fn position_with_access(id: WindowId, cell: Rect, frame: &mut access::FrameAcces
             0x0010 | 0x0200 | 0x4000 | 0x0004, // NOACTIVATE | NOOWNERZORDER | ASYNC | NOZORDER
         )
         .ne(&0)
-        .then_some(true)
+        .then_some((true, cell))
     }
 }
 
