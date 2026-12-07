@@ -8,6 +8,34 @@ pub enum Containment {
     CannotFit,
 }
 
+/// Пока ответ ожидается, разрешает отступление, но не дальнейшее продвижение за цель.
+pub fn limit_pending_progress(actual: Rect, safe: Rect, requested: Rect) -> Rect {
+    let start = [safe.left, safe.top, safe.right, safe.bottom];
+    let goal = [
+        requested.left,
+        requested.top,
+        requested.right,
+        requested.bottom,
+    ];
+    let mut edges = [actual.left, actual.top, actual.right, actual.bottom];
+    for i in 0..4 {
+        if goal[i] > start[i] {
+            edges[i] = edges[i].min(goal[i]);
+        } else if goal[i] < start[i] {
+            edges[i] = edges[i].max(goal[i]);
+        }
+    }
+    if edges[0] >= edges[2] || edges[1] >= edges[3] {
+        return safe;
+    }
+    Rect {
+        left: edges[0],
+        top: edges[1],
+        right: edges[2],
+        bottom: edges[3],
+    }
+}
+
 /// Не переносить ещё не подтверждённое сжатие к внешнему краю.
 pub fn guarded_resize_step(area: Rect, current: Rect, target: Rect) -> Option<Rect> {
     let dimensions = |r: Rect| {
@@ -45,7 +73,7 @@ pub fn guarded_resize_step(area: Rect, current: Rect, target: Rect) -> Option<Re
 }
 
 /// Консервативная память неподтверждённой области только на текущий жест.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ResizeLimit {
     lower: [Option<i32>; 4],
     upper: [Option<i32>; 4],
@@ -116,6 +144,49 @@ pub fn contain_translation(area: Rect, actual: Rect) -> Containment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_progress_caps_all_edges_both_directions_but_allows_retreat() {
+        let safe = Rect {
+            left: -500,
+            top: -400,
+            right: 500,
+            bottom: 400,
+        };
+        for edge in 0..4 {
+            for delta in [-80, 80] {
+                let change = |delta| {
+                    let mut r = safe;
+                    match edge {
+                        0 => r.left += delta,
+                        1 => r.top += delta,
+                        2 => r.right += delta,
+                        _ => r.bottom += delta,
+                    }
+                    r
+                };
+                let requested = change(delta);
+                assert_eq!(
+                    limit_pending_progress(change(delta * 2), safe, requested),
+                    requested
+                );
+                for retreat in [change(delta / 2), safe, change(-delta)] {
+                    assert_eq!(limit_pending_progress(retreat, safe, requested), retreat);
+                }
+            }
+        }
+        let requested = Rect {
+            right: 550,
+            bottom: 450,
+            ..safe
+        };
+        let actual = Rect {
+            right: 650,
+            bottom: 550,
+            ..safe
+        };
+        assert_eq!(limit_pending_progress(actual, safe, requested), requested);
+    }
 
     #[test]
     fn final_return_of_outside_active_uses_a_safe_intermediate_anchor() {

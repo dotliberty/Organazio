@@ -488,6 +488,32 @@ fn native_resize_boundary_restores_and_continues_on_both_axes_without_activation
                 assert_ne!(actual, step);
             }
         }
+        // Активный HWND: реальная SetWindowPos-коррекция и отдельное подтверждение.
+        for accepted in [false, true] {
+            assert!(position_with_access(active.0, current, &mut frame).is_some());
+            let mut goal = current;
+            if vertical {
+                goal.bottom = goal.top + if accepted { 500 } else { 200 };
+            } else {
+                goal.right = goal.left + if accepted { 700 } else { 300 };
+            }
+            let (sent, step) =
+                position_resize_with_access(active.0, goal, area, &mut frame).unwrap();
+            assert!(sent);
+            let mut active_ack = resize_active::ActiveResize::default();
+            active_ack.submit(step, goal, 0);
+            let actual = visible_bounds(active.0).unwrap();
+            assert_eq!(contain_translation(area, actual), Containment::Inside);
+            assert_eq!(
+                active_ack.observe(actual, 300_000_000),
+                if accepted {
+                    PendingStatus::Ready
+                } else {
+                    PendingStatus::Stalled
+                }
+            );
+            assert_eq!(active_ack.pending(), !accepted);
+        }
         assert_eq!(unsafe { GetForegroundWindow() }, foreground);
         assert_eq!(unsafe { IsWindowVisible(neighbor.0.handle()) }, 0);
     }

@@ -829,7 +829,7 @@ impl State {
     }
 
     fn complete_resize(&mut self, candidate: &ResizeSession) {
-        debug_assert!(candidate.final_submitted && !candidate.has_pending());
+        debug_assert!(candidate.final_submitted && candidate.pending_count() == 0);
         self.retry_boundary(candidate.snapshot.desktop, candidate.monitor, candidate.id);
         candidate.report(candidate.completion_result());
     }
@@ -861,7 +861,7 @@ impl State {
             candidate.cancel_reason = "work-area-changed";
             return None;
         }
-        if !candidate.has_pending() {
+        if !candidate.has_pending() && !candidate.active_resize_pending() {
             return Some(candidate.observe_pending(candidate.now_ns(), visible_bounds));
         }
         for &id in &candidate.order {
@@ -956,6 +956,16 @@ impl State {
         if !candidate.context_available {
             self.finishing_resize = Some(candidate);
             return;
+        }
+        if candidate.active_resize_pending() {
+            let Some(actual) = visible_bounds(candidate.id) else {
+                self.retire_resize(candidate, "active-limit-bounds-unavailable-at-end");
+                return;
+            };
+            if candidate.observe_active_resize(actual) == PendingStatus::Waiting {
+                self.finishing_resize = Some(candidate);
+                return;
+            }
         }
         let stalled_original = candidate.can_replace_final_wait(status);
         if candidate.boundary_failed || (status == PendingStatus::Stalled && !stalled_original) {
@@ -1116,9 +1126,17 @@ impl State {
         else {
             return false;
         };
+        if candidate.context_available {
+            candidate.observe_active_resize(after);
+        }
         if !candidate.context_available || candidate.boundary_failed {
             candidate.metrics.integrity_queries += frame.queries();
             candidate.metrics.waiting_frames += u64::from(candidate.has_pending());
+            return true;
+        }
+        if candidate.active_resize_pending() {
+            candidate.metrics.integrity_queries += frame.queries();
+            candidate.metrics.waiting_frames += 1;
             return true;
         }
         let now = candidate.now_ms();
@@ -1173,6 +1191,29 @@ impl State {
                         }
                     }
                 }
+            }
+            if pending_status == PendingStatus::Stalled && !candidate.boundary_stop {
+                candidate.stalled();
+            }
+            if let Some(target) = candidate.active_resize_target(after) {
+                let pre_send_scope = profile.scope(Stage::PreSend);
+                if desktops.current() != Some(desktop)
+                    || desktops.contains(candidate.id.handle()) != Some(true)
+                    || desktops.desktop(candidate.id.handle()) != Some(desktop)
+                    || monitor_area(candidate.monitor) != Some(candidate.area)
+                {
+                    candidate.cancel_reason = "context-changed-before-active-limit";
+                    return false;
+                }
+                drop(pre_send_scope);
+                let _scope = profile.scope(Stage::Position);
+                match position_resize_with_access(candidate.id, target, candidate.area, &mut frame)
+                {
+                    Some((true, step)) => candidate.submitted_active_resize(step, target),
+                    Some((false, _)) => {}
+                    None => candidate.active_resize_rejected(),
+                }
+                return true;
             }
             let staged = candidate.take_intermediate();
             let recovery_layout = if let Some((layout, _)) = &staged {
@@ -3554,6 +3595,7 @@ mod distribution;
 mod layers;
 #[path = "windows/resize.rs"]
 mod resize;
+mod resize_active;
 mod resize_context;
 mod resize_profile;
 #[path = "windows/resize_trace.rs"]
