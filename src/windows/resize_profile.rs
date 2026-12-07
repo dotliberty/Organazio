@@ -58,6 +58,8 @@ pub(super) struct ProfileStep {
     pub promotion_latched: Cell<bool>,
     pub promotion_changed: Cell<bool>,
     pub recovery: Cell<bool>,
+    pub membership_hits: Cell<u64>,
+    pub membership_queries: Cell<u64>,
 }
 
 impl ProfileStep {
@@ -94,6 +96,8 @@ pub(super) struct ResizeProfile {
     promotion_steps: u64,
     promotion_changes: u64,
     recovery_steps: u64,
+    membership_hits: u64,
+    membership_queries: u64,
 }
 
 impl ResizeProfile {
@@ -112,13 +116,16 @@ impl ResizeProfile {
         self.promotion_steps += u64::from(step.promotion_latched.get());
         self.promotion_changes += u64::from(step.promotion_changed.get());
         self.recovery_steps += u64::from(step.recovery.get());
+        self.membership_hits += step.membership_hits.get();
+        self.membership_queries += step.membership_queries.get();
     }
 
     pub fn report(&self, gesture: u64, windows: usize) {
         eprintln!(
-            "Organazio: resize-profile gesture={gesture} phase=active steps={} windows={windows} max_planned={} max_accepted={} max_pending={} multi_command_steps={} promotion_latched_steps={} promotion_changes={} recovery_steps={}",
+            "Organazio: resize-profile gesture={gesture} phase=active steps={} windows={windows} max_planned={} max_accepted={} max_pending={} multi_command_steps={} promotion_latched_steps={} promotion_changes={} recovery_steps={} readonly_membership_hits={} readonly_membership_queries={}",
             self.steps, self.max_planned, self.max_accepted, self.max_pending, self.multi_command_steps,
-            self.promotion_steps, self.promotion_changes, self.recovery_steps
+            self.promotion_steps, self.promotion_changes, self.recovery_steps,
+            self.membership_hits, self.membership_queries
         );
         for (stage, name) in STAGES {
             let sample = self.samples[stage as usize];

@@ -808,6 +808,7 @@ impl State {
         desktops: &DesktopManager,
         frame: &mut access::FrameAccess,
         profile: &ProfileStep,
+        membership: &mut FrameMembership,
     ) -> Option<PendingStatus> {
         let context_scope = profile.scope(Stage::Context);
         let desktop = candidate.snapshot.desktop;
@@ -848,12 +849,14 @@ impl State {
                 candidate.cancel_reason = "participant-access-changed";
                 return None;
             }
-            match (
-                desktops.contains(id.handle()),
-                desktops.desktop(id.handle()),
-            ) {
-                (Some(true), Some(found)) if found == desktop => {}
-                (None, _) | (_, None) => {
+            match membership.check(id, || {
+                (
+                    desktops.contains(id.handle()),
+                    desktops.desktop(id.handle()),
+                )
+            }) {
+                Membership::Here => {}
+                Membership::Unknown => {
                     candidate.wait_context("participant-desktop-unavailable");
                     return Some(PendingStatus::Waiting);
                 }
@@ -906,9 +909,14 @@ impl State {
         };
         let mut frame = access::FrameAccess::new();
         let final_profile = ProfileStep::default();
-        let Some(status) =
-            self.observe_resize(&mut candidate, desktops, &mut frame, &final_profile)
-        else {
+        let mut membership = FrameMembership::new(candidate.snapshot.desktop);
+        let Some(status) = self.observe_resize(
+            &mut candidate,
+            desktops,
+            &mut frame,
+            &final_profile,
+            &mut membership,
+        ) else {
             let reason = candidate.cancel_reason;
             self.retire_resize(candidate, reason);
             return;
@@ -998,11 +1006,15 @@ impl State {
         let started = Instant::now();
         let budget = candidate.pacer.period_ns();
         let profile = ProfileStep::default();
+        let mut membership = FrameMembership::new(candidate.snapshot.desktop);
         let requests_before = candidate.metrics.requests;
         let pending_before = candidate.pending_count();
         let promotion_before = candidate.promotion;
-        let keep = self.resize_frame(&mut candidate, desktops, &profile);
+        let keep = self.resize_frame(&mut candidate, desktops, &profile, &mut membership);
         let elapsed = started.elapsed();
+        let (hits, queries) = membership.counters();
+        profile.membership_hits.set(hits);
+        profile.membership_queries.set(queries);
         profile.promotion_latched.set(candidate.promotion.is_some());
         profile
             .promotion_changed
@@ -1030,6 +1042,7 @@ impl State {
         candidate: &mut ResizeSession,
         desktops: &DesktopManager,
         profile: &ProfileStep,
+        membership: &mut FrameMembership,
     ) -> bool {
         let context_scope = profile.scope(Stage::Context);
         let desktop = candidate.snapshot.desktop;
@@ -1059,7 +1072,8 @@ impl State {
         candidate.observe_input(after);
         let mut frame = access::FrameAccess::new();
         // Наблюдение собственных команд предшествует проверке смены монитора.
-        let Some(pending_status) = self.observe_resize(candidate, desktops, &mut frame, profile)
+        let Some(pending_status) =
+            self.observe_resize(candidate, desktops, &mut frame, profile, membership)
         else {
             return false;
         };
@@ -1103,12 +1117,14 @@ impl State {
                         candidate.cancel_reason = "participant-context-changed";
                         return false;
                     }
-                    match (
-                        desktops.contains(id.handle()),
-                        desktops.desktop(id.handle()),
-                    ) {
-                        (Some(true), Some(found)) if found == desktop => {}
-                        (None, _) | (_, None) => {
+                    match membership.check(id, || {
+                        (
+                            desktops.contains(id.handle()),
+                            desktops.desktop(id.handle()),
+                        )
+                    }) {
+                        Membership::Here => {}
+                        Membership::Unknown => {
                             candidate.wait_context("participant-desktop-unavailable");
                             return true;
                         }
@@ -3465,10 +3481,12 @@ mod distribution;
 mod layers;
 #[path = "windows/resize.rs"]
 mod resize;
+mod resize_context;
 mod resize_profile;
 #[path = "windows/resize_trace.rs"]
 mod resize_trace;
 use resize::{PendingStatus, ResizeSession};
+use resize_context::{FrameMembership, Membership};
 use resize_profile::{ProfileStep, Stage};
 
 mod pacing;
