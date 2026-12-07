@@ -1134,11 +1134,6 @@ impl State {
             candidate.metrics.waiting_frames += u64::from(candidate.has_pending());
             return true;
         }
-        if candidate.active_resize_pending() {
-            candidate.metrics.integrity_queries += frame.queries();
-            candidate.metrics.waiting_frames += 1;
-            return true;
-        }
         let now = candidate.now_ms();
         let full = candidate.validation.needs_full(now);
         if candidate.unchanged_at(after) && !full {
@@ -1207,10 +1202,14 @@ impl State {
                 }
                 drop(pre_send_scope);
                 let _scope = profile.scope(Stage::Position);
-                match position_resize_with_access(candidate.id, target, candidate.area, &mut frame)
-                {
-                    Some((true, step)) => candidate.submitted_active_resize(step, target),
-                    Some((false, _)) => {}
+                match position_active_resize_with_access(
+                    candidate.id,
+                    target,
+                    candidate.area,
+                    &mut frame,
+                ) {
+                    Some(true) => candidate.submitted_active_resize(target),
+                    Some(false) => {}
                     None => candidate.active_resize_rejected(),
                 }
                 return true;
@@ -1655,6 +1654,20 @@ fn position_resize_with_access(
     frame: &mut access::FrameAccess,
 ) -> Option<(bool, Rect)> {
     position_command(id, cell, Some(area), frame)
+}
+
+/// У активного системно растягиваемого окна нельзя менять неподвижную кромку
+/// промежуточным сжатием: посылаем целевой прямоугольник целиком.
+fn position_active_resize_with_access(
+    id: WindowId,
+    cell: Rect,
+    area: Rect,
+    frame: &mut access::FrameAccess,
+) -> Option<bool> {
+    if contain_translation(area, cell) != Containment::Inside {
+        return None;
+    }
+    position_with_access(id, cell, frame)
 }
 
 fn position_command(

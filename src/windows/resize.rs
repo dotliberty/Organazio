@@ -274,7 +274,7 @@ impl ResizeSession {
             && self.pending.targets.is_empty()
             && self.submitted_layout.is_none()
             && self.recovery.is_none()
-            && !self.active_resize.has_work()
+            && !self.active_resize.pending()
     }
 
     pub fn observe_pending(
@@ -563,7 +563,7 @@ impl ResizeSession {
 
     pub fn begin_final(&mut self, fallback: bool) {
         self.stalled_limit = None;
-        self.active_resize.discard_goal();
+        debug_assert!(!self.active_resize.pending());
         self.manual_restore = false;
         self.intermediate_layout = None;
         if self.boundary_rebase {
@@ -613,13 +613,12 @@ impl ResizeSession {
     pub fn observe_active_resize(&mut self, actual: Rect) -> PendingStatus {
         let pending = self.active_resize.pending();
         let status = self.active_resize.observe(actual, self.now_ns());
-        if status == PendingStatus::Stalled && !self.boundary_failed {
-            self.boundary_failed = true;
+        if status == PendingStatus::Stalled {
             self.record_transition(
                 self.now_ns(),
-                "active-limit-timeout",
+                "active-limit-unobserved",
                 "active-limit-wait",
-                "attempt-stopped",
+                "logical-limit-only",
                 Vec::new(),
             );
         } else if pending && status == PendingStatus::Ready {
@@ -635,11 +634,8 @@ impl ResizeSession {
     }
 
     pub fn active_resize_target(&self, after: Rect) -> Option<Rect> {
-        if self.boundary_failed || self.active_resize.pending() {
+        if self.boundary_failed || self.active_resize.pending() || self.active_resize.disabled() {
             return None;
-        }
-        if let Some(goal) = self.active_resize.goal() {
-            return (goal != after).then_some(goal);
         }
         if !self.active_is_resizing(after) {
             return None;
@@ -659,8 +655,8 @@ impl ResizeSession {
         })
     }
 
-    pub fn submitted_active_resize(&mut self, step: Rect, goal: Rect) {
-        self.active_resize.submit(step, goal, self.now_ns());
+    pub fn submitted_active_resize(&mut self, target: Rect) {
+        self.active_resize.submit(target, self.now_ns());
         self.metrics.requests += 1;
         self.record_transition(
             self.now_ns(),
@@ -669,19 +665,19 @@ impl ResizeSession {
             "active-limit-wait",
             vec![TargetTrace {
                 id: self.id,
-                target: step,
+                target,
                 actual: Some(self.observed_input),
             }],
         );
     }
 
     pub fn active_resize_rejected(&mut self) {
-        self.boundary_failed = true;
+        self.active_resize.reject();
         self.record_transition(
             self.now_ns(),
             "active-limit-rejected",
             "active",
-            "attempt-stopped",
+            "logical-limit-only",
             Vec::new(),
         );
     }
@@ -998,10 +994,13 @@ impl ResizeSession {
             m.stalls, m.recoveries, self.trace.borrow().id
         );
         eprintln!(
-            "Organazio: resize-active-limit gesture={} requests={} confirmed={} pending={}",
+            "Organazio: resize-active-limit gesture={} requests={} confirmed={} unobserved={} late_observed={} disabled={} pending={}",
             self.trace.borrow().id,
             self.active_resize.requests,
             self.active_resize.confirmed,
+            self.active_resize.unobserved,
+            self.active_resize.late_observed,
+            self.active_resize.disabled(),
             self.active_resize.pending()
         );
         for (id, metrics) in &self.pending.neighbors {
@@ -1212,7 +1211,7 @@ mod tests {
         });
         candidate.stalled();
         assert_eq!(candidate.active_resize_target(requested), Some(safe));
-        candidate.submitted_active_resize(safe, safe);
+        candidate.submitted_active_resize(safe);
         assert!(candidate.active_resize_pending());
         assert_eq!(candidate.active_resize_target(requested), None);
         assert_eq!(candidate.confirmed().cells(candidate.area, GAP), original);
@@ -1244,14 +1243,14 @@ mod tests {
     }
 
     #[test]
-    fn release_waits_for_active_ack_and_active_timeout_stops_only_current_attempt() {
+    fn release_waits_boundedly_but_unobserved_active_correction_does_not_stop_attempt() {
         let mut candidate = session(2);
         let safe = candidate.before;
         let beyond = Rect {
             right: safe.right + 100,
             ..safe
         };
-        candidate.submitted_active_resize(safe, safe);
+        candidate.submitted_active_resize(safe);
         assert_eq!(
             candidate.observe_active_resize(beyond),
             PendingStatus::Waiting
@@ -1262,15 +1261,103 @@ mod tests {
         candidate.begin_final(true);
         assert!(candidate.final_submitted);
         let mut refused = session(2);
-        refused.active_resize.submit(safe, safe, 0);
+        refused.active_resize.submit(safe, 0);
         refused.started = Instant::now() - Duration::from_secs(1);
         assert_eq!(
             refused.observe_active_resize(beyond),
             PendingStatus::Stalled
         );
-        assert!(refused.blocks_on_cancel());
+        assert!(!refused.blocks_on_cancel());
+        assert!(!refused.boundary_failed);
         assert_eq!(refused.active_resize_target(beyond), None);
+        let original = refused.confirmed().cells(refused.area, GAP);
+        let (_, fallback) =
+            refused.final_layout(beyond, |id| original.get(id.hwnd as usize - 1).copied());
+        assert!(fallback);
+        refused.begin_final(fallback);
+        for (&id, &cell) in refused.order.clone().iter().zip(&original) {
+            refused.pending.push(id, cell, 1_000_000_001);
+        }
+        acknowledge(&mut refused, 1_000_000_002, &original);
+        let mut state = State::new();
+        state.complete_resize(&refused);
+        assert!(
+            state.boundary_blocks.is_empty(),
+            "следующий захват не должен перестраивать сетку"
+        );
         assert!(!session(2).blocks_on_cancel());
+    }
+
+    #[test]
+    fn mouse_retreat_recovers_neighbors_while_own_target_is_unobserved_in_same_gesture() {
+        let mut candidate = session(2);
+        let safe = candidate.before;
+        let requested = Rect {
+            right: safe.right + 80,
+            ..safe
+        };
+        let original = candidate.confirmed().cells(candidate.area, GAP);
+        submit(&mut candidate, requested, 0);
+        candidate.submitted_active_resize(requested);
+        candidate.observe_pending(300_000_000, |id| {
+            original.get(id.hwnd as usize - 1).copied()
+        });
+        candidate.stalled();
+        assert_eq!(
+            candidate.observe_active_resize(safe),
+            PendingStatus::Waiting
+        );
+        let restore = candidate
+            .prepare_recovery(safe)
+            .expect("собственная ASYNC-коррекция не должна блокировать отступление");
+        for (id, cell) in candidate.neighbor_updates(&original) {
+            candidate.pending.push(id, cell, 300_000_001);
+        }
+        candidate.submitted(restore, None);
+        acknowledge(&mut candidate, 300_000_002, &original);
+        assert!(candidate.resume_if_safe(safe));
+        candidate.started = Instant::now() - Duration::from_secs(1);
+        assert_eq!(
+            candidate.observe_active_resize(safe),
+            PendingStatus::Stalled
+        );
+        assert!(!candidate.boundary_failed);
+        let retreat = Rect {
+            right: safe.right - 20,
+            ..safe
+        };
+        assert_eq!(candidate.active_resize_target(requested), None);
+        let cells = submit(&mut candidate, retreat, 1_000_000_000);
+        acknowledge(&mut candidate, 1_000_000_001, &cells);
+        assert_eq!(candidate.confirmed_input, retreat);
+        let (_, fallback) =
+            candidate.final_layout(retreat, |id| cells.get(id.hwnd as usize - 1).copied());
+        assert!(!fallback);
+        candidate.begin_final(fallback);
+        let mut state = State::new();
+        state.complete_resize(&candidate);
+        assert!(state.boundary_blocks.is_empty());
+        assert_eq!(candidate.active_resize.requests, 1);
+    }
+
+    #[test]
+    fn rejected_active_command_disables_only_physical_feedback() {
+        let mut candidate = session(2);
+        candidate.active_resize_rejected();
+        assert!(!candidate.boundary_failed);
+        assert!(!candidate.blocks_on_cancel());
+        assert_eq!(
+            candidate.active_resize_target(Rect {
+                right: candidate.before.right + 100,
+                ..candidate.before
+            }),
+            None
+        );
+        let retreat = Rect {
+            right: candidate.before.right - 20,
+            ..candidate.before
+        };
+        assert_ne!(candidate.layout_at(retreat), candidate.initial);
     }
 
     #[test]

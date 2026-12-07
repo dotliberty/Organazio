@@ -5,9 +5,12 @@ use super::Rect;
 #[derive(Default)]
 pub(super) struct ActiveResize {
     pending: Option<(Rect, u64)>,
-    goal: Option<Rect>,
+    unobserved_target: Option<Rect>,
+    disabled: bool,
     pub requests: u64,
     pub confirmed: u64,
+    pub unobserved: u64,
+    pub late_observed: u64,
 }
 
 impl ActiveResize {
@@ -15,46 +18,43 @@ impl ActiveResize {
         self.pending.is_some()
     }
 
-    pub fn has_work(&self) -> bool {
-        self.pending.is_some() || self.goal.is_some()
+    pub fn disabled(&self) -> bool {
+        self.disabled
     }
 
-    pub fn goal(&self) -> Option<Rect> {
-        self.goal
-    }
-
-    pub fn submit(&mut self, step: Rect, goal: Rect, now_ns: u64) {
-        debug_assert!(self.pending.is_none());
-        self.pending = Some((step, now_ns));
-        self.goal = Some(goal);
+    pub fn submit(&mut self, target: Rect, now_ns: u64) {
+        debug_assert!(self.pending.is_none() && !self.disabled);
+        self.pending = Some((target, now_ns));
         self.requests += 1;
     }
 
     pub fn observe(&mut self, actual: Rect, now_ns: u64) -> PendingStatus {
         let Some((step, sent_ns)) = self.pending else {
-            if self.goal == Some(actual) {
-                self.goal = None;
+            if self.unobserved_target == Some(actual) {
+                self.unobserved_target = None;
+                self.late_observed += 1;
             }
             return PendingStatus::Ready;
         };
         if actual == step {
             self.pending = None;
             self.confirmed += 1;
-            if self.goal == Some(step) {
-                self.goal = None;
-            }
             PendingStatus::Ready
         } else if now_ns.saturating_sub(sent_ns) >= 250_000_000 {
+            // Прекращаем точное ожидание, не утверждая отмену принятой ОС команды.
+            self.pending = None;
+            self.unobserved_target = Some(step);
+            self.unobserved += 1;
+            self.disabled = true;
             PendingStatus::Stalled
         } else {
             PendingStatus::Waiting
         }
     }
 
-    /// Только неотправленная вторая фаза; принятую ОС команду не отменяет.
-    pub fn discard_goal(&mut self) {
+    pub fn reject(&mut self) {
         debug_assert!(self.pending.is_none());
-        self.goal = None;
+        self.disabled = true;
     }
 }
 
@@ -63,7 +63,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn active_ack_waits_and_intermediate_does_not_finish_the_goal() {
+    fn own_ack_is_separate_and_only_one_request_is_pending() {
         let step = Rect {
             left: 0,
             top: 0,
@@ -72,27 +72,20 @@ mod tests {
         };
         let goal = Rect { left: 100, ..step };
         let mut active = ActiveResize::default();
-        active.submit(step, goal, 0);
+        active.submit(step, 0);
         assert_eq!(active.observe(goal, 1), PendingStatus::Waiting);
         assert!(active.pending());
         assert_eq!(active.observe(step, 2), PendingStatus::Ready);
         assert!(!active.pending());
-        assert_eq!(active.goal(), Some(goal));
-        active.submit(goal, goal, 3);
+        active.submit(goal, 3);
         assert_eq!(active.observe(goal, 4), PendingStatus::Ready);
-        assert!(!active.has_work());
+        assert!(!active.pending());
         assert_eq!(active.confirmed, 2);
-        active.submit(step, goal, 5);
-        assert_eq!(active.observe(step, 6), PendingStatus::Ready);
-        assert_eq!(active.observe(goal, 7), PendingStatus::Ready);
-        assert!(
-            !active.has_work(),
-            "неотправленная вторая фаза не нужна, если цель уже достигнута"
-        );
+        assert!(!active.disabled());
     }
 
     #[test]
-    fn timeout_is_not_ack_or_cancellation_and_release_discards_only_unsent_phase() {
+    fn mouse_overwrite_disables_only_physical_guard_without_claiming_ack_or_cancellation() {
         let step = Rect {
             left: 0,
             top: 0,
@@ -101,12 +94,17 @@ mod tests {
         };
         let goal = Rect { left: 100, ..step };
         let mut active = ActiveResize::default();
-        active.submit(step, goal, 0);
+        active.submit(step, 0);
         assert_eq!(active.observe(goal, 250_000_000), PendingStatus::Stalled);
-        assert!(active.pending());
+        assert!(!active.pending());
+        assert!(active.disabled());
+        assert_eq!(active.confirmed, 0);
+        assert_eq!(active.unobserved, 1);
         assert_eq!(active.requests, 1);
         assert_eq!(active.observe(step, 250_000_001), PendingStatus::Ready);
-        active.discard_goal();
-        assert!(!active.has_work());
+        assert!(!active.pending());
+        assert!(active.disabled());
+        assert_eq!(active.late_observed, 1);
+        assert_eq!(active.confirmed, 0);
     }
 }

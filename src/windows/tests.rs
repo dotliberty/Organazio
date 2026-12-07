@@ -493,15 +493,15 @@ fn native_resize_boundary_restores_and_continues_on_both_axes_without_activation
             assert!(position_with_access(active.0, current, &mut frame).is_some());
             let mut goal = current;
             if vertical {
-                goal.bottom = goal.top + if accepted { 500 } else { 200 };
+                goal.top = goal.bottom - if accepted { 500 } else { 200 };
             } else {
-                goal.right = goal.left + if accepted { 700 } else { 300 };
+                goal.left = goal.right - if accepted { 700 } else { 300 };
             }
-            let (sent, step) =
-                position_resize_with_access(active.0, goal, area, &mut frame).unwrap();
+            let sent =
+                position_active_resize_with_access(active.0, goal, area, &mut frame).unwrap();
             assert!(sent);
             let mut active_ack = resize_active::ActiveResize::default();
-            active_ack.submit(step, goal, 0);
+            active_ack.submit(goal, 0);
             let actual = visible_bounds(active.0).unwrap();
             assert_eq!(contain_translation(area, actual), Containment::Inside);
             assert_eq!(
@@ -512,7 +512,13 @@ fn native_resize_boundary_restores_and_continues_on_both_axes_without_activation
                     PendingStatus::Stalled
                 }
             );
-            assert_eq!(active_ack.pending(), !accepted);
+            assert!(!active_ack.pending());
+            assert_eq!(active_ack.disabled(), !accepted);
+            if accepted {
+                assert_eq!(actual, goal);
+                assert_eq!(actual.bottom, current.bottom);
+                assert_eq!(actual.right, current.right);
+            }
         }
         assert_eq!(unsafe { GetForegroundWindow() }, foreground);
         assert_eq!(unsafe { IsWindowVisible(neighbor.0.handle()) }, 0);
