@@ -807,7 +807,9 @@ impl State {
         candidate: &mut ResizeSession,
         desktops: &DesktopManager,
         frame: &mut access::FrameAccess,
+        profile: &ProfileStep,
     ) -> Option<PendingStatus> {
+        let context_scope = profile.scope(Stage::Context);
         let desktop = candidate.snapshot.desktop;
         candidate.context_available = true;
         if self.paused {
@@ -861,14 +863,19 @@ impl State {
                 }
             }
         }
+        drop(context_scope);
         let now_ns = candidate.now_ns();
-        let status = candidate.observe_pending(now_ns, visible_bounds);
+        let status = {
+            let _scope = profile.scope(Stage::Pending);
+            candidate.observe_pending(now_ns, visible_bounds)
+        };
         if status == PendingStatus::Missing {
             candidate.cancel_reason = "pending-target-missing";
             return None;
         }
         let area = candidate.area;
         let monitor = candidate.monitor;
+        let _scope = profile.scope(Stage::Safety);
         candidate.protect_bounds(now_ns, |id| {
             if desktops.current() != Some(desktop)
                 || desktops.contains(id.handle()) != Some(true)
@@ -898,7 +905,10 @@ impl State {
             return;
         };
         let mut frame = access::FrameAccess::new();
-        let Some(status) = self.observe_resize(&mut candidate, desktops, &mut frame) else {
+        let final_profile = ProfileStep::default();
+        let Some(status) =
+            self.observe_resize(&mut candidate, desktops, &mut frame, &final_profile)
+        else {
             let reason = candidate.cancel_reason;
             self.retire_resize(candidate, reason);
             return;
@@ -987,8 +997,21 @@ impl State {
         };
         let started = Instant::now();
         let budget = candidate.pacer.period_ns();
-        let keep = self.resize_frame(&mut candidate, desktops);
+        let profile = ProfileStep::default();
+        let requests_before = candidate.metrics.requests;
+        let pending_before = candidate.pending_count();
+        let promotion_before = candidate.promotion;
+        let keep = self.resize_frame(&mut candidate, desktops, &profile);
         let elapsed = started.elapsed();
+        profile.promotion_latched.set(candidate.promotion.is_some());
+        profile
+            .promotion_changed
+            .set(candidate.promotion != promotion_before);
+        let accepted = candidate.metrics.requests.saturating_sub(requests_before);
+        let pending = pending_before.max(candidate.pending_count());
+        candidate
+            .profile
+            .record(profile, elapsed, accepted, pending);
         candidate.metrics.record(elapsed, budget);
         candidate.metrics.missed_intervals += candidate.pacer.complete(
             candidate.now_ns(),
@@ -1002,7 +1025,13 @@ impl State {
         }
     }
 
-    fn resize_frame(&self, candidate: &mut ResizeSession, desktops: &DesktopManager) -> bool {
+    fn resize_frame(
+        &self,
+        candidate: &mut ResizeSession,
+        desktops: &DesktopManager,
+        profile: &ProfileStep,
+    ) -> bool {
+        let context_scope = profile.scope(Stage::Context);
         let desktop = candidate.snapshot.desktop;
         if !candidate.id.live() {
             candidate.cancel_reason = "active-destroyed-or-pid-changed";
@@ -1020,14 +1049,18 @@ impl State {
             candidate.cancel_reason = "group-membership-or-order-changed";
             return false;
         }
+        drop(context_scope);
+        let input_scope = profile.scope(Stage::Input);
         let Some(after) = visible_bounds(candidate.id) else {
             candidate.cancel_reason = "active-bounds-unavailable";
             return false;
         };
+        drop(input_scope);
         candidate.observe_input(after);
         let mut frame = access::FrameAccess::new();
         // Наблюдение собственных команд предшествует проверке смены монитора.
-        let Some(pending_status) = self.observe_resize(candidate, desktops, &mut frame) else {
+        let Some(pending_status) = self.observe_resize(candidate, desktops, &mut frame, profile)
+        else {
             return false;
         };
         if !candidate.context_available || candidate.boundary_failed {
@@ -1043,6 +1076,7 @@ impl State {
         }
         let keep = (|| {
             if full {
+                let _scope = profile.scope(Stage::FullScan);
                 candidate.metrics.full_scans += 1;
                 let Some(current) = snapshot_with_access(desktops, &mut frame) else {
                     candidate.wait_context("snapshot-unavailable");
@@ -1055,6 +1089,7 @@ impl State {
                 candidate.context_ready();
                 candidate.validation.validated(now);
             } else {
+                let _scope = profile.scope(Stage::LocalCheck);
                 for &id in &candidate.order {
                     if !id.live()
                         || !observable(id.handle())
@@ -1118,10 +1153,12 @@ impl State {
                 }
             };
             let recovering = recovery_layout.is_some();
+            profile.recovery.set(recovering);
             if !recovering && candidate.last_bounds == Some(after) {
                 candidate.metrics.unchanged += 1;
                 return true;
             }
+            let geometry_scope = profile.scope(Stage::Geometry);
             let layout = recovery_layout.unwrap_or_else(|| candidate.layout_at(after));
             let cells = layout.cells(candidate.area, GAP);
             candidate.metrics.layouts += 1;
@@ -1129,7 +1166,11 @@ impl State {
                 candidate.cancel_reason = "cell-count-mismatch";
                 return false;
             }
-            for (id, cell) in candidate.neighbor_updates(&cells) {
+            let updates = candidate.neighbor_updates(&cells);
+            profile.planned.set(updates.len());
+            drop(geometry_scope);
+            for (id, cell) in updates {
+                let pre_send_scope = profile.scope(Stage::PreSend);
                 if desktops.current() != Some(desktop)
                     || desktops.contains(id.handle()) != Some(true)
                     || desktops.desktop(id.handle()) != Some(desktop)
@@ -1137,8 +1178,13 @@ impl State {
                     candidate.cancel_reason = "context-changed-before-neighbor-command";
                     return false;
                 }
+                drop(pre_send_scope);
                 let sent_ns = candidate.now_ns();
-                match position_with_access(id, cell, &mut frame) {
+                let positioned = {
+                    let _scope = profile.scope(Stage::Position);
+                    position_with_access(id, cell, &mut frame)
+                };
+                match positioned {
                     Some(sent) => {
                         candidate.metrics.requests += u64::from(sent);
                         if sent {
@@ -1151,6 +1197,7 @@ impl State {
                     }
                 }
             }
+            let _scope = profile.scope(Stage::Geometry);
             candidate.submitted(layout, (!recovering).then_some(after));
             true
         })();
@@ -3418,9 +3465,11 @@ mod distribution;
 mod layers;
 #[path = "windows/resize.rs"]
 mod resize;
+mod resize_profile;
 #[path = "windows/resize_trace.rs"]
 mod resize_trace;
 use resize::{PendingStatus, ResizeSession};
+use resize_profile::{ProfileStep, Stage};
 
 mod pacing;
 #[path = "windows/shadow.rs"]

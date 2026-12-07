@@ -1295,6 +1295,99 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "opt-in pure geometry timing; no HWND, OS queries, or user windows"]
+    fn benchmark_resize_geometry_topologies() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERATIONS: usize = 4000;
+        const SERIES: usize = 5;
+        for (name, counts) in [
+            ("2+2", vec![2, 2]),
+            ("3+1", vec![3, 1]),
+            ("2+1", vec![2, 1]),
+        ] {
+            let count: usize = counts.iter().sum();
+            let mut rows = GridLayout {
+                rows: vec![1; counts.len()],
+                columns: counts.iter().map(|&n| vec![1; n]).collect(),
+                strip: None,
+                local: None,
+            };
+            rows.local = Some(LocalLayout::new(AREA, rows.cells(AREA, 0)));
+            let normal_before = rows.cells(AREA, 6)[0];
+            for rotate in [false, true] {
+                let area = if rotate { transposed(AREA) } else { AREA };
+                let initial = if rotate {
+                    transposed_layout(&rows, AREA)
+                } else {
+                    rows.clone()
+                };
+                let before = initial.cells(area, 6)[0];
+                for promote in [false, true] {
+                    if promote && name != "2+1" {
+                        continue;
+                    }
+                    let mut samples = Vec::new();
+                    let mut changed = 0usize;
+                    let mut promoted = 0usize;
+                    for _ in 0..SERIES {
+                        let mut previous = initial.cells(area, 6);
+                        let mut promotion = None;
+                        let started = Instant::now();
+                        for step in 0..ITERATIONS {
+                            let delta = (step % 97) as i32 - 48;
+                            let mut after = Rect {
+                                bottom: normal_before.bottom
+                                    + if promote {
+                                        AREA.height() / 4 + 80 + delta / 2
+                                    } else {
+                                        delta
+                                    },
+                                ..normal_before
+                            };
+                            if promote {
+                                after.right += delta;
+                            }
+                            if rotate {
+                                after = transposed(after);
+                            }
+                            let mut layout = black_box(&initial).clone();
+                            if promotion.is_none() {
+                                promotion = initial.promotion_direction(area, 0, before, after, 6);
+                            }
+                            let promoted_now = promotion
+                                .is_some_and(|side| layout.promote(area, 0, side, after, 6));
+                            if !promoted_now {
+                                layout.resize(area, 0, before, after, 6);
+                            }
+                            let cells = layout.cells(area, 6);
+                            changed += cells
+                                .iter()
+                                .enumerate()
+                                .filter(|(index, cell)| {
+                                    *index != 0 && previous.get(*index) != Some(*cell)
+                                })
+                                .count();
+                            promoted += usize::from(promoted_now);
+                            black_box(&cells);
+                            previous = cells;
+                        }
+                        samples.push(started.elapsed().as_nanos() as f64 / ITERATIONS as f64);
+                        assert_eq!(previous.len(), count);
+                    }
+                    samples.sort_by(f64::total_cmp);
+                    println!(
+                        "geometry-bench topology={name} orientation={} mode={} representation=local windows={count} median_ns={:.1} changed_neighbors_per_step={:.3} promotion_steps={} iterations={ITERATIONS} series={SERIES}",
+                        if rotate { "columns" } else { "rows" },
+                        if promote { "promotion" } else { "seam" },
+                        samples[SERIES / 2], changed as f64 / (ITERATIONS * SERIES) as f64, promoted
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn vertical_boundary_is_local_from_both_sides_past_old_promotion_threshold() {
         for index in 0..4 {
             let mut layout = GridLayout::new(4);

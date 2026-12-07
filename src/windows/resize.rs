@@ -1,4 +1,5 @@
 //! Состояние одного жеста и сводные замеры, без покадрового вывода.
+use super::resize_profile::ResizeProfile;
 use super::resize_trace::{ResizeTrace, TargetTrace, Transition};
 use super::*;
 use crate::model::pacing::{diagnostic_target_hz, FramePacer};
@@ -148,6 +149,7 @@ pub(super) struct ResizeSession {
     pub last_bounds: Option<Rect>,
     pub validation: ResizeValidation,
     pub metrics: ResizeMetrics,
+    pub profile: ResizeProfile,
     pub pacer: FramePacer,
     pub target_hz: u32,
     pub monitor_hz: u32,
@@ -201,6 +203,7 @@ impl ResizeSession {
             last_bounds: None,
             validation: ResizeValidation::default(),
             metrics: ResizeMetrics::default(),
+            profile: ResizeProfile::default(),
             pacer: FramePacer::new(target_hz, 0),
             target_hz,
             monitor_hz,
@@ -347,6 +350,10 @@ impl ResizeSession {
 
     pub fn has_pending(&self) -> bool {
         !self.pending.targets.is_empty()
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending.targets.len()
     }
 
     pub fn pending_status(&self) -> PendingStatus {
@@ -757,6 +764,12 @@ impl ResizeSession {
                 metrics.max_ns / 1000
             );
         }
+        let gesture = self.trace.borrow().id;
+        self.profile.report(gesture, self.order.len());
+        eprintln!(
+            "Organazio: resize-profile-shape gesture={gesture} monitor={} area={:?} participants={:?} initial_cells={:?}",
+            self.monitor, self.area, self.order, self.initial.cells(self.area, GAP)
+        );
         self.trace.borrow_mut().report(self.id);
     }
 
