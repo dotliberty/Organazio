@@ -8,6 +8,50 @@ pub enum Containment {
     CannotFit,
 }
 
+/// Консервативная память неподтверждённой области только на текущий жест.
+#[derive(Default)]
+pub struct ResizeLimit {
+    lower: [Option<i32>; 4],
+    upper: [Option<i32>; 4],
+    safe: Option<Rect>,
+}
+
+impl ResizeLimit {
+    pub fn remember(&mut self, failed: Rect, safe: Rect) {
+        let failed = [failed.left, failed.top, failed.right, failed.bottom];
+        let edges = [safe.left, safe.top, safe.right, safe.bottom];
+        for i in 0..4 {
+            if failed[i] > edges[i] {
+                self.upper[i] = Some(self.upper[i].map_or(edges[i], |old| old.min(edges[i])));
+            } else if failed[i] < edges[i] {
+                self.lower[i] = Some(self.lower[i].map_or(edges[i], |old| old.max(edges[i])));
+            }
+        }
+        self.safe = Some(safe);
+    }
+
+    pub fn apply(&self, input: Rect) -> Rect {
+        let mut edges = [input.left, input.top, input.right, input.bottom];
+        for (i, edge) in edges.iter_mut().enumerate() {
+            let low = self.lower[i].unwrap_or(i32::MIN);
+            let high = self.upper[i].unwrap_or(i32::MAX);
+            if low > high {
+                return self.safe.unwrap_or(input);
+            }
+            *edge = (*edge).clamp(low, high);
+        }
+        if edges[0] >= edges[2] || edges[1] >= edges[3] {
+            return self.safe.unwrap_or(input);
+        }
+        Rect {
+            left: edges[0],
+            top: edges[1],
+            right: edges[2],
+            bottom: edges[3],
+        }
+    }
+}
+
 pub fn contain_translation(area: Rect, actual: Rect) -> Containment {
     let width = i64::from(actual.right) - i64::from(actual.left);
     let height = i64::from(actual.bottom) - i64::from(actual.top);
@@ -34,6 +78,82 @@ pub fn contain_translation(area: Rect, actual: Rect) -> Containment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gesture_limit_mirrors_all_edges_remembers_nearby_rejections_and_resets() {
+        let safe = Rect {
+            left: -100,
+            top: -50,
+            right: 500,
+            bottom: 450,
+        };
+        for edge in 0..4 {
+            for delta in [-80, 80] {
+                let change = |delta| {
+                    let mut rect = safe;
+                    match edge {
+                        0 => rect.left += delta,
+                        1 => rect.top += delta,
+                        2 => rect.right += delta,
+                        _ => rect.bottom += delta,
+                    }
+                    rect
+                };
+                let mut limit = ResizeLimit::default();
+                limit.remember(change(delta), safe);
+                for further in [delta / 2, delta, delta * 2] {
+                    assert_eq!(limit.apply(change(further)), safe);
+                }
+                assert_eq!(limit.apply(change(-delta)), change(-delta));
+                limit.remember(change(delta + delta.signum()), safe);
+                assert_eq!(limit.apply(change(delta)), safe);
+                assert_eq!(ResizeLimit::default().apply(change(delta)), change(delta));
+            }
+        }
+    }
+
+    #[test]
+    fn corner_limit_keeps_both_restrictions_and_handles_invalid_combination() {
+        let safe = Rect {
+            left: 0,
+            top: 0,
+            right: 600,
+            bottom: 400,
+        };
+        let mut limit = ResizeLimit::default();
+        limit.remember(
+            Rect {
+                right: 700,
+                bottom: 500,
+                ..safe
+            },
+            safe,
+        );
+        assert_eq!(
+            limit.apply(Rect {
+                right: 650,
+                bottom: 450,
+                ..safe
+            }),
+            safe
+        );
+        let allowed = Rect {
+            right: 550,
+            bottom: 350,
+            ..safe
+        };
+        assert_eq!(limit.apply(allowed), allowed);
+        assert_eq!(
+            limit.apply(Rect {
+                left: 650,
+                right: 700,
+                ..safe
+            }),
+            safe
+        );
+        limit.remember(Rect { right: 650, ..safe }, allowed);
+        assert_eq!(limit.apply(safe), allowed);
+    }
 
     #[test]
     fn four_edges_and_corners_preserve_size_on_negative_coordinates() {

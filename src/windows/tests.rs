@@ -25,6 +25,76 @@ fn boundary_block_follows_participants_across_monitors_until_explicit_retry() {
     assert!(!state.boundary_blocked(desktop, 20, &[escaped]));
 }
 
+#[test]
+fn resize_monitor_exception_is_only_for_active_size_change_not_neighbor_or_translation() {
+    let area = Rect {
+        left: 0,
+        top: 0,
+        right: 1200,
+        bottom: 800,
+    };
+    let ids = [WindowId { hwnd: 1, pid: 7 }, WindowId { hwnd: 2, pid: 7 }];
+    let initial = GridLayout::new(2);
+    let cells = initial.cells(area, GAP);
+    let snapshot = Snapshot {
+        desktop: Guid::default(),
+        windows: ids
+            .iter()
+            .map(|&id| Observed {
+                id,
+                monitor: 10,
+                area,
+            })
+            .collect(),
+        elevated: Vec::new(),
+        inaccessible: Vec::new(),
+    };
+    let group = Group {
+        order: ids.to_vec(),
+        layout: initial.clone(),
+    };
+    let mut candidate = ResizeSession::new(
+        snapshot.windows[0].clone(),
+        snapshot.clone(),
+        ids.to_vec(),
+        initial,
+        cells[0],
+        cells.clone(),
+        None,
+    );
+    let mut current = snapshot.clone();
+    current.windows[0].monitor = 20;
+    current.windows[0].area.top += 800;
+    current.windows[0].area.bottom += 800;
+    let stretched = Rect {
+        bottom: cells[0].bottom + 1500,
+        ..cells[0]
+    };
+    assert!(candidate.matches_resize(&current, &group, stretched));
+    let translated = Rect {
+        top: cells[0].top + 1500,
+        bottom: cells[0].bottom + 1500,
+        ..cells[0]
+    };
+    assert!(!candidate.matches_resize(&current, &group, translated));
+    current.windows[1].monitor = 20;
+    assert!(!candidate.matches_resize(&current, &group, stretched));
+    current = snapshot.clone();
+    current.desktop.a += 1;
+    assert!(!candidate.matches_resize(&current, &group, stretched));
+    // Определение resize опирается на реальный старт, не на ожидаемую ячейку.
+    candidate.interaction_before = Rect {
+        right: cells[0].right + 20,
+        ..cells[0]
+    };
+    let same_actual_size = Rect {
+        left: candidate.interaction_before.left + 100,
+        right: candidate.interaction_before.right + 100,
+        ..candidate.interaction_before
+    };
+    assert!(!candidate.active_is_resizing(same_actual_size));
+}
+
 #[repr(C)]
 struct BoundaryWindowPos {
     hwnd: Hwnd,
@@ -57,7 +127,7 @@ unsafe extern "system" fn boundary_test_proc(
 
 #[test]
 #[ignore = "only own hidden TOOLWINDOW/NOACTIVATE windows; synthetic off-screen work area"]
-fn native_resize_boundary_returns_real_minimum_size_window_without_resizing_or_activation() {
+fn native_resize_boundary_restores_and_continues_on_both_axes_without_activation() {
     struct OwnWindow(WindowId);
     impl Drop for OwnWindow {
         fn drop(&mut self) {
@@ -114,23 +184,24 @@ fn native_resize_boundary_returns_real_minimum_size_window_without_resizing_or_a
     let neighbor = create();
     let foreground = unsafe { GetForegroundWindow() };
     for vertical in [false, true] {
-        let target = if vertical {
-            Rect {
-                left: area.left,
-                top: area.bottom - 32,
-                right: area.left + 600,
-                bottom: area.bottom,
-            }
-        } else {
-            Rect {
-                left: area.right - 32,
-                top: area.top,
-                right: area.right,
-                bottom: area.top + 400,
-            }
-        };
-        let initial = GridLayout::new(2);
+        let mut initial = GridLayout::new(2);
+        if vertical {
+            let top_half = Rect {
+                left: area.left + GAP,
+                top: area.top + GAP,
+                right: area.right - GAP,
+                bottom: area.top + 600 - GAP,
+            };
+            assert!(initial.promote(area, 0, Direction::Up, top_half, GAP));
+        }
         let cells = initial.cells(area, GAP);
+        let safe_input = cells[0];
+        let mut failed = safe_input;
+        if vertical {
+            failed.bottom += 400;
+        } else {
+            failed.right += 800;
+        }
         let mut session = ResizeSession::new(
             Observed {
                 id: active.0,
@@ -150,17 +221,24 @@ fn native_resize_boundary_returns_real_minimum_size_window_without_resizing_or_a
             None,
         );
         let mut frame = access::FrameAccess::new();
-        assert_eq!(
-            position_with_access(neighbor.0, target, &mut frame),
-            Some(true)
-        );
+        for (&id, cell) in session.order.iter().zip(session.preview.iter().copied()) {
+            assert!(position_with_access(id, cell, &mut frame).is_some());
+        }
+        assert!(position_with_access(active.0, failed, &mut frame).is_some());
+        let failed_layout = session.layout_at(failed);
+        let targets = failed_layout.cells(area, GAP);
+        for (id, cell) in session.neighbor_updates(&targets) {
+            if position_with_access(id, cell, &mut frame) == Some(true) {
+                session.pending.push(id, cell, 0);
+            }
+        }
+        session.submitted(failed_layout, Some(failed));
         let actual = visible_bounds(neighbor.0).unwrap();
         assert_ne!(
             contain_translation(area, actual),
             Containment::Inside,
             "принятый SetWindowPos не означает принятия размера"
         );
-        session.pending.push(neighbor.0, target, 0);
         session.observe_pending(1, visible_bounds);
         assert!(session.boundary_stop);
         let mut corrections = 0;
@@ -181,6 +259,70 @@ fn native_resize_boundary_returns_real_minimum_size_window_without_resizing_or_a
         );
         session.protect_bounds(3, |_| panic!("нет повторной команды"));
         assert_eq!(corrections, 1);
+        assert!(position_with_access(active.0, safe_input, &mut frame).is_some());
+        let restored = session
+            .prepare_recovery(safe_input)
+            .expect("сетка должна восстанавливаться");
+        let restored_cells = restored.cells(area, GAP);
+        for (id, cell) in session.neighbor_updates(&restored_cells) {
+            if position_with_access(id, cell, &mut frame) == Some(true) {
+                session.pending.push(id, cell, 4);
+            }
+        }
+        session.submitted(restored, None);
+        assert_eq!(
+            session.observe_pending(5, visible_bounds),
+            PendingStatus::Ready
+        );
+        assert!(!session.boundary_stop);
+        for _ in 0..3 {
+            let limited = session.layout_at(failed).cells(area, GAP);
+            assert_eq!(limited, restored_cells);
+            assert!(session.neighbor_updates(&limited).is_empty());
+        }
+        let mut allowed = safe_input;
+        if vertical {
+            allowed.bottom -= 100;
+        } else {
+            allowed.right -= 100;
+        }
+        assert!(position_with_access(active.0, allowed, &mut frame).is_some());
+        let continued = session.layout_at(allowed);
+        let continued_cells = continued.cells(area, GAP);
+        assert_ne!(continued_cells, restored_cells);
+        for (id, cell) in session.neighbor_updates(&continued_cells) {
+            if position_with_access(id, cell, &mut frame) == Some(true) {
+                session.pending.push(id, cell, 6);
+            }
+        }
+        session.submitted(continued, Some(allowed));
+        assert_eq!(
+            session.observe_pending(7, visible_bounds),
+            PendingStatus::Ready
+        );
+        let (finished, fallback) = session.final_layout(allowed, visible_bounds);
+        assert!(!fallback);
+        session.begin_final(fallback);
+        for (&id, cell) in session.order.iter().zip(finished.cells(area, GAP)) {
+            assert!(position_with_access(id, cell, &mut frame).is_some());
+            assert_eq!(visible_bounds(id), Some(cell));
+        }
+        assert!(!session.blocks_on_cancel());
+        let next_cells = finished.cells(area, GAP);
+        let mut next = ResizeSession::new(
+            Observed {
+                id: active.0,
+                monitor: 0,
+                area,
+            },
+            session.snapshot.clone(),
+            session.order.clone(),
+            finished,
+            next_cells[0],
+            next_cells,
+            None,
+        );
+        assert_ne!(next.layout_at(failed).cells(area, GAP), session.preview);
         assert_eq!(unsafe { GetForegroundWindow() }, foreground);
         assert_eq!(unsafe { IsWindowVisible(neighbor.0.handle()) }, 0);
     }
@@ -720,12 +862,31 @@ fn resize_context_rejects_desktop_monitor_membership_pid_and_order_changes() {
     other = current.clone();
     other.windows[0].monitor = 11;
     assert!(!candidate.matches(&other, &group));
+    let stretched = Rect {
+        bottom: area.bottom + 500,
+        ..area
+    };
+    assert!(
+        candidate.matches_resize(&other, &group, stretched),
+        "центр растягиваемого активного окна не означает перенос"
+    );
+    let translated = Rect {
+        top: area.top + 500,
+        bottom: area.bottom + 500,
+        ..area
+    };
+    assert!(
+        !candidate.matches_resize(&other, &group, translated),
+        "обычный перенос по-прежнему меняет монитор"
+    );
     other = current.clone();
     other.windows[0].area.right += 1;
     assert!(!candidate.matches(&other, &group));
+    assert!(!candidate.matches_resize(&other, &group, stretched));
     other = current.clone();
     other.windows[0].id.pid = 8;
     assert!(!candidate.matches(&other, &group));
+    assert!(!candidate.matches_resize(&other, &group, stretched));
     other = current.clone();
     other.windows.clear();
     assert!(!candidate.matches(&other, &group));

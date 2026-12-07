@@ -2,7 +2,7 @@
 use super::resize_trace::{ResizeTrace, TargetTrace, Transition};
 use super::*;
 use crate::model::pacing::{diagnostic_target_hz, FramePacer};
-use crate::model::resize_bounds::{contain_translation, Containment};
+use crate::model::resize_bounds::{contain_translation, Containment, ResizeLimit};
 use crate::model::resize_feedback::RecoveryGate;
 use crate::model::ResizeValidation;
 use std::cell::RefCell;
@@ -141,6 +141,7 @@ pub(super) struct ResizeSession {
     pub area: Rect,
     pub order: Vec<WindowId>,
     pub before: Rect,
+    pub interaction_before: Rect,
     pub initial: GridLayout,
     pub preview: Vec<Rect>,
     pub promotion: Option<Direction>,
@@ -165,8 +166,13 @@ pub(super) struct ResizeSession {
     pub boundary_stop: bool,
     pub boundary_failed: bool,
     boundary_attempted: BTreeSet<WindowId>,
+    boundary_input: Option<Rect>,
+    boundary_restoring: bool,
+    limit: ResizeLimit,
     pub final_submitted: bool,
     pub final_fallback: bool,
+    pub context_available: bool,
+    context_wait_reason: Option<&'static str>,
 }
 
 impl ResizeSession {
@@ -189,6 +195,7 @@ impl ResizeSession {
             order,
             initial: initial.clone(),
             before,
+            interaction_before: before,
             preview,
             promotion: None,
             last_bounds: None,
@@ -212,8 +219,13 @@ impl ResizeSession {
             boundary_stop: false,
             boundary_failed: false,
             boundary_attempted: BTreeSet::new(),
+            boundary_input: None,
+            boundary_restoring: false,
+            limit: ResizeLimit::default(),
             final_submitted: false,
             final_fallback: false,
+            context_available: true,
+            context_wait_reason: None,
         }
     }
 
@@ -276,6 +288,10 @@ impl ResizeSession {
             })
         {
             self.boundary_stop = true;
+            let failed = self.last_bounds.unwrap_or(self.before);
+            self.boundary_input = Some(failed);
+            self.limit.remember(failed, self.confirmed_input);
+            self.recovery = Some(RecoveryGate::new(failed, self.confirmed_input));
             self.record_transition(
                 now_ns,
                 "boundary-escaped",
@@ -291,6 +307,7 @@ impl ResizeSession {
             self.record_transition(
                 now_ns,
                 match status {
+                    PendingStatus::Ready if self.boundary_restoring => "boundary-grid-restored",
                     PendingStatus::Ready
                         if self.recovery.as_ref().is_some_and(RecoveryGate::attempted) =>
                     {
@@ -307,6 +324,13 @@ impl ResizeSession {
             );
         }
         self.pending_status = status;
+        if status == PendingStatus::Ready && self.boundary_restoring {
+            self.boundary_stop = false;
+            self.boundary_restoring = false;
+            self.recovery = None;
+            self.last_bounds = None;
+            self.validation.invalidate();
+        }
         if status == PendingStatus::Ready && !self.boundary_stop {
             if let Some((layout, promotion, input)) = self.submitted_layout.take() {
                 self.confirmed_layout = layout;
@@ -381,6 +405,17 @@ impl ResizeSession {
         if sent || self.boundary_failed {
             if sent {
                 self.pending_status = PendingStatus::Waiting;
+                // После коррекции финальная раскладка тоже должна быть отправлена и проверена заново.
+                self.final_submitted = false;
+                if self.boundary_restoring {
+                    // Возврат другого соседа не подтверждает прежнюю восстановительную раскладку.
+                    self.boundary_restoring = false;
+                    self.submitted_layout = None;
+                    self.recovery = Some(RecoveryGate::new(
+                        self.boundary_input.unwrap_or(self.before),
+                        self.confirmed_input,
+                    ));
+                }
             }
             self.record_transition(
                 now_ns,
@@ -404,18 +439,55 @@ impl ResizeSession {
         self.confirmed_layout.clone()
     }
 
+    pub fn blocks_on_cancel(&self) -> bool {
+        self.boundary_failed
+    }
+
+    pub fn had_boundary(&self) -> bool {
+        self.boundary_input.is_some()
+    }
+
+    pub fn wait_context(&mut self, reason: &'static str) {
+        self.context_available = false;
+        self.validation.invalidate();
+        if self.context_wait_reason != Some(reason) {
+            self.context_wait_reason = Some(reason);
+            self.record_transition(self.now_ns(), reason, "active", "context-wait", Vec::new());
+        }
+    }
+
+    pub fn context_ready(&mut self) {
+        self.context_available = true;
+        self.context_wait_reason = None;
+    }
+
+    pub fn active_is_resizing(&self, after: Rect) -> bool {
+        (i64::from(after.right)
+            - i64::from(after.left)
+            - (i64::from(self.interaction_before.right) - i64::from(self.interaction_before.left)))
+        .abs()
+            > 1
+            || (i64::from(after.bottom)
+                - i64::from(after.top)
+                - (i64::from(self.interaction_before.bottom)
+                    - i64::from(self.interaction_before.top)))
+            .abs()
+                > 1
+    }
+
     pub fn begin_final(&mut self, fallback: bool) {
         // Финальная партия заменяет ожидание старой, но не отменяет команды в Windows.
         self.pending.targets.clear();
         self.submitted_layout = None;
         self.recovery = None;
+        self.boundary_restoring = false;
         self.pending_status = PendingStatus::Ready;
         self.final_submitted = true;
         self.final_fallback = fallback;
     }
 
     pub fn completion_result(&self) -> &'static str {
-        if self.boundary_stop {
+        if self.boundary_input.is_some() {
             "finished-confirmed-boundary-return"
         } else if self.final_fallback {
             "finished-confirmed-fallback"
@@ -435,10 +507,37 @@ impl ResizeSession {
     }
 
     pub fn prepare_recovery(&mut self, after: Rect) -> Option<GridLayout> {
-        if self.boundary_stop {
-            return None;
-        }
         self.observed_input = after;
+        if self.boundary_stop {
+            if self.boundary_failed || self.has_pending() || self.boundary_restoring {
+                return None;
+            }
+            let returned = self
+                .recovery
+                .as_ref()
+                .is_some_and(|gate| gate.can_recover(after))
+                || (self.boundary_input == Some(self.confirmed_input)
+                    && after == self.confirmed_input);
+            if !returned {
+                return None;
+            }
+            if let Some(gate) = &mut self.recovery {
+                gate.mark_attempted();
+            }
+            self.boundary_restoring = true;
+            self.submitted_layout = None;
+            self.promotion = self.confirmed_promotion;
+            self.preview.clear();
+            self.last_bounds = None;
+            self.record_transition(
+                self.now_ns(),
+                "boundary-grid-restore-prepared",
+                "boundary-returned",
+                "boundary-restoring",
+                Vec::new(),
+            );
+            return Some(self.confirmed_layout.clone());
+        }
         let gate = self.recovery.as_mut()?;
         if !gate.can_recover(after) {
             return None;
@@ -488,7 +587,7 @@ impl ResizeSession {
         self.submitted_layout = Some((
             layout,
             self.promotion,
-            after.unwrap_or(self.confirmed_input),
+            after.map_or(self.confirmed_input, |input| self.limit.apply(input)),
         ));
         self.pending_status = if self.pending.targets.is_empty() {
             PendingStatus::Ready
@@ -498,7 +597,11 @@ impl ResizeSession {
         if after.is_none() {
             self.record_transition(
                 self.now_ns(),
-                "recovery-submitted",
+                if self.boundary_restoring {
+                    "boundary-grid-restore-submitted"
+                } else {
+                    "recovery-submitted"
+                },
                 "recovering",
                 Self::status_name(self.pending_status),
                 self.target_trace(),
@@ -658,9 +761,10 @@ impl ResizeSession {
     }
 
     pub fn layout_at(&mut self, after: Rect) -> GridLayout {
+        let after = self.limit.apply(after);
         let mut layout = self.initial.clone();
         if let Some(index) = self.order.iter().position(|&id| id == self.id) {
-            if self.promotion.is_none() {
+            if self.promotion.is_none() && !self.had_boundary() {
                 self.promotion =
                     self.initial
                         .promotion_direction(self.area, index, self.before, after, GAP);
@@ -676,7 +780,7 @@ impl ResizeSession {
     }
 
     pub fn neighbor_updates(&self, cells: &[Rect]) -> Vec<(WindowId, Rect)> {
-        if self.boundary_stop {
+        if self.boundary_stop && !self.boundary_restoring {
             return Vec::new();
         }
         self.order
@@ -697,6 +801,38 @@ impl ResizeSession {
                 window.id == self.id && window.monitor == self.monitor && window.area == self.area
             })
     }
+
+    pub fn matches_resize(&self, current: &Snapshot, group: &Group, after: Rect) -> bool {
+        if !self.active_is_resizing(after) && !self.boundary_stop {
+            return self.matches(current, group);
+        }
+        self.order == group.order
+            && current.desktop == self.snapshot.desktop
+            && current.elevated == self.snapshot.elevated
+            && current.inaccessible == self.snapshot.inaccessible
+            && current.windows.len() == self.snapshot.windows.len()
+            && current
+                .windows
+                .iter()
+                .zip(&self.snapshot.windows)
+                .all(|(now, old)| {
+                    if self.monitor_may_differ(old.id, after) {
+                        now.id == old.id && (now.monitor != old.monitor || now.area == old.area)
+                    } else {
+                        now == old
+                    }
+                })
+    }
+
+    pub fn monitor_may_differ(&self, id: WindowId, after: Rect) -> bool {
+        (id == self.id && self.active_is_resizing(after))
+            || (self.boundary_stop
+                && self
+                    .pending
+                    .targets
+                    .iter()
+                    .any(|target| target.id == id && target.corrective))
+    }
 }
 
 impl Drop for ResizeSession {
@@ -708,6 +844,385 @@ impl Drop for ResizeSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monitor_exception_for_returning_neighbor_expires_with_its_pending_command() {
+        let mut candidate = session(3);
+        candidate.snapshot.windows = candidate
+            .order
+            .iter()
+            .map(|&id| Observed {
+                id,
+                monitor: candidate.monitor,
+                area: candidate.area,
+            })
+            .collect();
+        let group = Group {
+            order: candidate.order.clone(),
+            layout: candidate.initial.clone(),
+        };
+        let id = candidate.order[1];
+        let target = Rect {
+            left: 1170,
+            top: 6,
+            right: 1194,
+            bottom: 394,
+        };
+        let actual = Rect {
+            right: 1450,
+            ..target
+        };
+        candidate.pending.push(id, target, 0);
+        let mut moved = candidate.snapshot.clone();
+        moved.windows[1].monitor = 20;
+        assert!(!candidate.matches_resize(&moved, &group, candidate.before));
+        candidate.observe_pending(1, |_| Some(actual));
+        let Containment::Move(returned) = contain_translation(candidate.area, actual) else {
+            unreachable!()
+        };
+        candidate.protect_bounds(1, |_| Some(returned));
+        assert!(candidate.matches_resize(&moved, &group, candidate.before));
+        moved.windows[2].monitor = 20;
+        assert!(!candidate.matches_resize(&moved, &group, candidate.before));
+        moved.windows[2].monitor = candidate.monitor;
+        candidate.observe_pending(2, |_| Some(returned));
+        assert!(!candidate.matches_resize(&moved, &group, candidate.before));
+        assert!(!candidate.blocks_on_cancel());
+    }
+
+    #[test]
+    fn boundary_cycle_covers_four_directions_release_and_new_gesture_without_manual_retry() {
+        for edge in 0..4 {
+            let mut candidate = session(4);
+            let original = candidate.initial.cells(candidate.area, GAP);
+            let index = match edge {
+                0 => 1,
+                1 => 2,
+                _ => 0,
+            };
+            candidate.id = candidate.order[index];
+            candidate.before = original[index];
+            candidate.interaction_before = candidate.before;
+            candidate.confirmed_input = candidate.before;
+            let safe = candidate.before;
+            let mut failed = safe;
+            match edge {
+                0 => failed.left -= 450,
+                1 => failed.top -= 250,
+                2 => failed.right += 450,
+                _ => failed.bottom += 250,
+            }
+            let requested = submit(&mut candidate, failed, 0);
+            let neighbor = requested
+                .iter()
+                .zip(&original)
+                .enumerate()
+                .find(|(i, (now, old))| {
+                    *i != index
+                        && if edge % 2 == 0 {
+                            now.width() < old.width()
+                        } else {
+                            now.height() < old.height()
+                        }
+                })
+                .map(|(i, _)| i)
+                .expect("должен сжиматься сосед");
+            let mut actual = requested.clone();
+            match edge {
+                0 => actual[neighbor].left = actual[neighbor].right - 700,
+                1 => actual[neighbor].top = actual[neighbor].bottom - 600,
+                2 => actual[neighbor].right = actual[neighbor].left + 700,
+                _ => actual[neighbor].bottom = actual[neighbor].top + 600,
+            }
+            let Containment::Move(returned) = contain_translation(candidate.area, actual[neighbor])
+            else {
+                panic!("нужен выход по выбранному краю")
+            };
+            acknowledge(&mut candidate, 1, &actual);
+            candidate.protect_bounds(1, |_| Some(returned));
+            actual[neighbor] = returned;
+            assert_eq!(
+                acknowledge(&mut candidate, 2, &actual),
+                PendingStatus::Ready
+            );
+            assert!(
+                !candidate.blocks_on_cancel(),
+                "подтверждённый возврат не блокирует группу"
+            );
+            let restored = candidate.prepare_recovery(safe).unwrap();
+            for (id, cell) in candidate.neighbor_updates(&original) {
+                candidate.pending.push(id, cell, 3);
+            }
+            candidate.submitted(restored, None);
+            acknowledge(&mut candidate, 4, &original);
+            assert!(!candidate.boundary_stop);
+            let limited = candidate.layout_at(failed).cells(candidate.area, GAP);
+            assert_eq!(limited, original);
+            let (finished, _) =
+                candidate.final_layout(failed, |id| original.get(id.hwnd as usize - 1).copied());
+            candidate.begin_final(true);
+            assert_eq!(finished.cells(candidate.area, GAP), original);
+            assert!(!candidate.blocks_on_cancel());
+
+            let mut state = State::new();
+            state.groups.insert(
+                (candidate.snapshot.desktop, candidate.monitor),
+                Group {
+                    order: candidate.order.clone(),
+                    layout: finished,
+                },
+            );
+            state.retire_resize(candidate, "synthetic-context-cancel-after-success");
+            assert!(state.boundary_blocks.is_empty());
+            let mut next = session(4);
+            next.id = next.order[index];
+            next.before = safe;
+            next.interaction_before = safe;
+            next.confirmed_input = safe;
+            assert_ne!(
+                next.layout_at(failed).cells(next.area, GAP),
+                original,
+                "ограничение не переносится в следующий жест"
+            );
+        }
+    }
+
+    #[test]
+    fn temporary_unknown_context_and_successful_cancellation_do_not_latch_group_block() {
+        let mut candidate = session(2);
+        candidate.boundary_stop = true;
+        candidate.wait_context("desktop-unavailable");
+        candidate.wait_context("desktop-unavailable");
+        assert!(!candidate.context_available);
+        assert!(!candidate.blocks_on_cancel());
+        assert_eq!(
+            candidate.trace.borrow().events(),
+            vec!["desktop-unavailable"]
+        );
+        candidate.context_ready();
+        assert!(candidate.context_available);
+        let mut state = State::new();
+        state.retire_resize(candidate, "desktop-changed");
+        assert!(state.boundary_blocks.is_empty());
+
+        let mut refused = session(2);
+        refused.boundary_failed = true;
+        state.retire_resize(refused, "boundary-return-failed");
+        assert_eq!(state.boundary_blocks.len(), 1);
+    }
+
+    #[test]
+    fn another_correction_cannot_be_mistaken_for_restored_or_final_grid() {
+        for finalizing in [false, true] {
+            let mut candidate = session(3);
+            let original = candidate.initial.cells(candidate.area, GAP);
+            let first = candidate.order[1];
+            let second = candidate.order[2];
+            let target = Rect {
+                left: 1170,
+                top: 6,
+                right: 1194,
+                bottom: 394,
+            };
+            let outside = Rect {
+                right: 1450,
+                ..target
+            };
+            candidate.last_bounds = Some(Rect {
+                right: candidate.before.right + 80,
+                ..candidate.before
+            });
+            candidate.pending.push(first, target, 0);
+            candidate.observe_pending(1, |_| Some(outside));
+            let Containment::Move(returned) = contain_translation(candidate.area, outside) else {
+                unreachable!()
+            };
+            candidate.protect_bounds(1, |_| Some(returned));
+            candidate.observe_pending(2, |_| Some(returned));
+            let layout = if finalizing {
+                candidate.begin_final(true);
+                candidate.confirmed()
+            } else {
+                candidate.prepare_recovery(candidate.before).unwrap()
+            };
+            for (id, cell) in candidate.neighbor_updates(&original) {
+                candidate.pending.push(id, cell, 3);
+            }
+            if finalizing {
+                // Финальная отправка не использует neighbor_updates и включает всех участников.
+                for (&id, &cell) in candidate.order.iter().zip(&original) {
+                    candidate.pending.push(id, cell, 3);
+                }
+            } else {
+                candidate.submitted(layout, None);
+            }
+            let second_outside = Rect {
+                left: 6,
+                top: 770,
+                right: 1194,
+                bottom: 1000,
+            };
+            let Containment::Move(second_returned) =
+                contain_translation(candidate.area, second_outside)
+            else {
+                unreachable!()
+            };
+            candidate.observe_pending(4, |id| {
+                Some(if id == second {
+                    second_outside
+                } else {
+                    original[id.hwnd as usize - 1]
+                })
+            });
+            candidate.protect_bounds(4, |id| {
+                assert_eq!(id, second);
+                Some(second_returned)
+            });
+            assert!(
+                !candidate.final_submitted,
+                "коррекция не завершает финальную раскладку"
+            );
+            candidate.observe_pending(5, |id| {
+                Some(if id == second {
+                    second_returned
+                } else {
+                    original[id.hwnd as usize - 1]
+                })
+            });
+            assert!(candidate.boundary_stop);
+            assert!(!candidate.boundary_restoring);
+            assert!(candidate.submitted_layout.is_none());
+            assert!(!candidate.blocks_on_cancel());
+            assert!(!candidate
+                .trace
+                .borrow()
+                .events()
+                .contains(&"boundary-grid-restored"));
+        }
+    }
+
+    #[test]
+    fn release_at_each_boundary_stage_keeps_confirmed_layout_without_manual_block() {
+        for stage in 0..4 {
+            let mut candidate = session(2);
+            let original = candidate.initial.cells(candidate.area, GAP);
+            let safe = candidate.before;
+            let failed = Rect {
+                right: safe.right + 400,
+                ..safe
+            };
+            let targets = submit(&mut candidate, failed, 0);
+            let outside = Rect {
+                right: targets[1].left + 450,
+                ..targets[1]
+            };
+            let Containment::Move(returned) = contain_translation(candidate.area, outside) else {
+                unreachable!()
+            };
+            candidate.observe_pending(1, |_| Some(outside));
+            candidate.protect_bounds(1, |_| Some(returned));
+            if stage > 0 {
+                candidate.observe_pending(2, |_| Some(returned));
+            }
+            if stage > 1 {
+                let restore = candidate.prepare_recovery(safe).unwrap();
+                for (id, cell) in candidate.neighbor_updates(&original) {
+                    candidate.pending.push(id, cell, 3);
+                }
+                candidate.submitted(restore, None);
+            }
+            if stage > 2 {
+                acknowledge(&mut candidate, 4, &original);
+            }
+            let had_pending = candidate.has_pending();
+            let (finished, fallback) =
+                candidate.final_layout(failed, |id| original.get(id.hwnd as usize - 1).copied());
+            assert_eq!(finished.cells(candidate.area, GAP), original);
+            assert_eq!(fallback, stage < 3);
+            assert_eq!(
+                candidate.has_pending(),
+                had_pending,
+                "выбор финала не отменяет ожидание и не выдаёт команды"
+            );
+            assert!(!candidate.blocks_on_cancel());
+        }
+    }
+
+    #[test]
+    fn boundary_return_restores_grid_resumes_and_remembers_limit_until_release() {
+        let mut session = session(2);
+        let safe = session.before;
+        let failed = Rect {
+            right: safe.right + 400,
+            ..safe
+        };
+        let rejected_cells = submit(&mut session, failed, 0);
+        let neighbor = session.order[1];
+        let target = rejected_cells[1];
+        let actual = Rect {
+            right: target.left + 450,
+            ..target
+        };
+        let Containment::Move(returned) = contain_translation(session.area, actual) else {
+            panic!("нужно воспроизвести реальный выход")
+        };
+        session.observe_pending(1, |_| Some(actual));
+        session.protect_bounds(1, |_| Some(returned));
+        assert_eq!(
+            session.observe_pending(2, |_| Some(returned)),
+            PendingStatus::Ready
+        );
+        let restored = session
+            .prepare_recovery(safe)
+            .expect("подтверждённый возврат должен разрешать восстановление сетки");
+        let restored_cells = restored.cells(session.area, GAP);
+        let updates = session.neighbor_updates(&restored_cells);
+        assert!(
+            !updates.is_empty(),
+            "восстановление не должно подавляться boundary_stop"
+        );
+        for (id, cell) in updates {
+            session.pending.push(id, cell, 3);
+        }
+        session.submitted(restored, None);
+        assert_eq!(
+            acknowledge(&mut session, 4, &restored_cells),
+            PendingStatus::Ready
+        );
+        assert!(session.resume_if_safe(safe));
+        assert!(
+            !session.boundary_stop,
+            "возврат не выключает весь оставшийся жест"
+        );
+        let requests = session.pending.neighbors[&neighbor].requests;
+        for delta in [400, 401, 600, 400] {
+            let repeated = Rect {
+                right: safe.right + delta,
+                ..safe
+            };
+            let bounded = session.layout_at(repeated);
+            assert_eq!(bounded.cells(session.area, GAP), restored_cells);
+            assert!(session.neighbor_updates(&restored_cells).is_empty());
+        }
+        assert_eq!(session.pending.neighbors[&neighbor].requests, requests);
+        let allowed = Rect {
+            right: safe.right - 50,
+            ..safe
+        };
+        let next_cells = submit(&mut session, allowed, 5);
+        assert_ne!(
+            next_cells, restored_cells,
+            "допустимое движение должно продолжаться"
+        );
+        assert_eq!(
+            acknowledge(&mut session, 6, &next_cells),
+            PendingStatus::Ready
+        );
+        let (finished, fallback) =
+            session.final_layout(allowed, |id| next_cells.get(id.hwnd as usize - 1).copied());
+        assert!(!fallback);
+        assert_eq!(finished.cells(session.area, GAP), next_cells);
+    }
 
     #[test]
     fn boundary_return_is_size_preserving_once_and_does_not_train_rejected_layout() {

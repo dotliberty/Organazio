@@ -699,6 +699,9 @@ impl State {
         if self.boundary_blocked(current.desktop, window.monitor, &[window.id]) {
             return;
         }
+        let Some(interaction_before) = visible_bounds(window.id) else {
+            return;
+        };
         let Some(group) = self.groups.get(&(current.desktop, window.monitor)) else {
             return;
         };
@@ -734,6 +737,7 @@ impl State {
             self.diagnostic_hz,
         );
         session.metrics.full_scans = 1;
+        session.interaction_before = interaction_before;
         session.metrics.integrity_queries = frame.queries();
         self.resize = Some(session);
     }
@@ -743,11 +747,24 @@ impl State {
             .into_iter()
             .flatten()
         {
-            if session.boundary_stop || session.has_pending() {
-                self.block_resize(&session, reason);
-            }
-            session.report(reason);
+            self.retire_resize(session, reason);
         }
+    }
+
+    fn retire_resize(&mut self, candidate: ResizeSession, reason: &str) {
+        if candidate.blocks_on_cancel() {
+            self.block_resize(&candidate, reason);
+        } else if candidate.had_boundary() {
+            if let Some(group) = self
+                .groups
+                .get_mut(&(candidate.snapshot.desktop, candidate.monitor))
+            {
+                group.layout = candidate.confirmed();
+            }
+        }
+        candidate.report(reason);
+        self.dirty = true;
+        self.pending = None;
     }
 
     fn boundary_blocked(&self, desktop: Guid, monitor: isize, ids: &[WindowId]) -> bool {
@@ -792,31 +809,62 @@ impl State {
         frame: &mut access::FrameAccess,
     ) -> Option<PendingStatus> {
         let desktop = candidate.snapshot.desktop;
-        if self.paused
-            || desktops.current() != Some(desktop)
-            || monitor_area(candidate.monitor) != Some(candidate.area)
-        {
+        candidate.context_available = true;
+        if self.paused {
+            candidate.cancel_reason = "paused";
+            return None;
+        }
+        let Some(current_desktop) = desktops.current() else {
+            candidate.wait_context("desktop-unavailable");
+            return Some(PendingStatus::Waiting);
+        };
+        if current_desktop != desktop {
+            candidate.cancel_reason = "desktop-changed";
+            return None;
+        }
+        if monitor_area(candidate.monitor) != Some(candidate.area) {
+            candidate.cancel_reason = "work-area-changed";
             return None;
         }
         if !candidate.has_pending() {
             return Some(candidate.observe_pending(candidate.now_ns(), visible_bounds));
         }
         for &id in &candidate.order {
+            if !id.live() {
+                candidate.cancel_reason = "participant-destroyed-or-pid-changed";
+                return None;
+            }
             if self.is_floating(id)
-                || !id.live()
                 || !observable(id.handle())
                 || !tile_style(id.handle())
                 || unsafe { IsZoomed(id.handle()) } != 0
-                || !frame.can_manage(id)
-                || desktops.contains(id.handle()) != Some(true)
-                || desktops.desktop(id.handle()) != Some(desktop)
             {
+                candidate.cancel_reason = "participant-ineligible";
                 return None;
+            }
+            if !frame.can_manage(id) {
+                candidate.cancel_reason = "participant-access-changed";
+                return None;
+            }
+            match (
+                desktops.contains(id.handle()),
+                desktops.desktop(id.handle()),
+            ) {
+                (Some(true), Some(found)) if found == desktop => {}
+                (None, _) | (_, None) => {
+                    candidate.wait_context("participant-desktop-unavailable");
+                    return Some(PendingStatus::Waiting);
+                }
+                _ => {
+                    candidate.cancel_reason = "participant-desktop-changed";
+                    return None;
+                }
             }
         }
         let now_ns = candidate.now_ns();
         let status = candidate.observe_pending(now_ns, visible_bounds);
         if status == PendingStatus::Missing {
+            candidate.cancel_reason = "pending-target-missing";
             return None;
         }
         let area = candidate.area;
@@ -851,13 +899,14 @@ impl State {
         };
         let mut frame = access::FrameAccess::new();
         let Some(status) = self.observe_resize(&mut candidate, desktops, &mut frame) else {
-            // Не продолжать автоматическую раскладку поверх незавершённых команд.
-            if candidate.boundary_stop || candidate.has_pending() {
-                self.block_resize(&candidate, "final-context-or-window-missing");
-            }
-            candidate.report("cancelled-at-end");
+            let reason = candidate.cancel_reason;
+            self.retire_resize(candidate, reason);
             return;
         };
+        if !candidate.context_available {
+            self.finishing_resize = Some(candidate);
+            return;
+        }
         let stalled_original = status == PendingStatus::Stalled
             && !candidate.boundary_stop
             && !candidate.final_submitted;
@@ -872,29 +921,27 @@ impl State {
         }
         candidate.metrics.full_scans += 1;
         let Some(current) = snapshot_with_access(desktops, &mut frame) else {
-            self.block_resize(&candidate, "final-snapshot-unavailable");
-            candidate.report("finished-boundary-blocked");
+            candidate.wait_context("final-snapshot-unavailable");
+            self.finishing_resize = Some(candidate);
             return;
         };
         let Some(group) = self.groups.get_mut(&(current.desktop, candidate.monitor)) else {
             candidate.report("cancelled-at-end");
             return;
         };
-        if !candidate.matches(&current, group) {
-            if candidate.boundary_stop || candidate.final_submitted {
-                self.block_resize(&candidate, "final-context-changed");
-            }
-            candidate.report("cancelled-at-end");
+        let Some(after) = visible_bounds(candidate.id) else {
+            self.retire_resize(candidate, "active-bounds-unavailable-at-end");
+            return;
+        };
+        if !candidate.matches_resize(&current, group, after) {
+            self.retire_resize(candidate, "final-context-changed");
             return;
         }
+        candidate.context_ready();
         if candidate.final_submitted {
             candidate.report(candidate.completion_result());
             return;
         }
-        let Some(after) = visible_bounds(candidate.id) else {
-            candidate.report("cancelled-at-end");
-            return;
-        };
         let (layout, fallback) = candidate.final_layout(after, visible_bounds);
         let cells = layout.cells(candidate.area, GAP);
         if cells.len() != candidate.order.len() {
@@ -910,8 +957,7 @@ impl State {
                 || desktops.desktop(id.handle()) != Some(current.desktop)
                 || monitor_area(candidate.monitor) != Some(candidate.area)
             {
-                self.block_resize(&candidate, "final-context-changed");
-                candidate.report("finished-boundary-blocked");
+                self.retire_resize(candidate, "final-context-changed-before-command");
                 return;
             }
             match position_with_access(id, cell, &mut frame) {
@@ -951,31 +997,31 @@ impl State {
         if keep {
             self.resize = Some(candidate);
         } else {
-            if candidate.boundary_stop || candidate.has_pending() {
-                self.block_resize(&candidate, "resize-context-changed");
-            }
-            candidate.report(candidate.cancel_reason);
-            self.dirty = true;
+            let reason = candidate.cancel_reason;
+            self.retire_resize(candidate, reason);
         }
     }
 
     fn resize_frame(&self, candidate: &mut ResizeSession, desktops: &DesktopManager) -> bool {
         let desktop = candidate.snapshot.desktop;
-        if self.paused
-            || !candidate.id.live()
-            || self.is_floating(candidate.id)
-            || desktops.current() != Some(desktop)
-            || monitor_area(candidate.monitor) != Some(candidate.area)
-        {
+        if !candidate.id.live() {
+            candidate.cancel_reason = "active-destroyed-or-pid-changed";
+            return false;
+        }
+        if self.is_floating(candidate.id) {
+            candidate.cancel_reason = "active-became-floating";
             return false;
         }
         let Some(group) = self.groups.get(&(desktop, candidate.monitor)) else {
+            candidate.cancel_reason = "source-group-missing";
             return false;
         };
         if group.order != candidate.order {
+            candidate.cancel_reason = "group-membership-or-order-changed";
             return false;
         }
         let Some(after) = visible_bounds(candidate.id) else {
+            candidate.cancel_reason = "active-bounds-unavailable";
             return false;
         };
         candidate.observe_input(after);
@@ -984,7 +1030,7 @@ impl State {
         let Some(pending_status) = self.observe_resize(candidate, desktops, &mut frame) else {
             return false;
         };
-        if candidate.boundary_stop {
+        if !candidate.context_available || candidate.boundary_failed {
             candidate.metrics.integrity_queries += frame.queries();
             candidate.metrics.waiting_frames += u64::from(candidate.has_pending());
             return true;
@@ -999,11 +1045,14 @@ impl State {
             if full {
                 candidate.metrics.full_scans += 1;
                 let Some(current) = snapshot_with_access(desktops, &mut frame) else {
-                    return false;
+                    candidate.wait_context("snapshot-unavailable");
+                    return true;
                 };
-                if !candidate.matches(&current, group) {
+                if !candidate.matches_resize(&current, group, after) {
+                    candidate.cancel_reason = "snapshot-context-changed";
                     return false;
                 }
+                candidate.context_ready();
                 candidate.validation.validated(now);
             } else {
                 for &id in &candidate.order {
@@ -1011,39 +1060,61 @@ impl State {
                         || !observable(id.handle())
                         || !tile_style(id.handle())
                         || unsafe { IsZoomed(id.handle()) } != 0
-                        || unsafe { MonitorFromWindow(id.handle(), 2) } as isize
+                        || (unsafe { MonitorFromWindow(id.handle(), 2) } as isize
                             != candidate.monitor
+                            && !candidate.monitor_may_differ(id, after))
                         || !frame.can_manage(id)
-                        || desktops.contains(id.handle()) != Some(true)
-                        || desktops.desktop(id.handle()) != Some(desktop)
                     {
+                        candidate.cancel_reason = "participant-context-changed";
                         return false;
+                    }
+                    match (
+                        desktops.contains(id.handle()),
+                        desktops.desktop(id.handle()),
+                    ) {
+                        (Some(true), Some(found)) if found == desktop => {}
+                        (None, _) | (_, None) => {
+                            candidate.wait_context("participant-desktop-unavailable");
+                            return true;
+                        }
+                        _ => {
+                            candidate.cancel_reason = "participant-desktop-changed";
+                            return false;
+                        }
                     }
                 }
             }
-            let recovery_layout = match pending_status {
-                PendingStatus::Missing => {
-                    candidate.cancel_reason = "pending-target-missing";
-                    return false;
-                }
-                PendingStatus::Waiting => {
+            let recovery_layout = if candidate.boundary_stop {
+                let Some(layout) = candidate.prepare_recovery(after) else {
                     candidate.metrics.waiting_frames += 1;
                     return true;
-                }
-                PendingStatus::Stalled => {
-                    candidate.stalled();
-                    let Some(layout) = candidate.prepare_recovery(after) else {
-                        candidate.metrics.waiting_frames += 1;
-                        return true;
-                    };
-                    Some(layout)
-                }
-                PendingStatus::Ready => {
-                    if !candidate.resume_if_safe(after) {
+                };
+                Some(layout)
+            } else {
+                match pending_status {
+                    PendingStatus::Missing => {
+                        candidate.cancel_reason = "pending-target-missing";
+                        return false;
+                    }
+                    PendingStatus::Waiting => {
                         candidate.metrics.waiting_frames += 1;
                         return true;
                     }
-                    None
+                    PendingStatus::Stalled => {
+                        candidate.stalled();
+                        let Some(layout) = candidate.prepare_recovery(after) else {
+                            candidate.metrics.waiting_frames += 1;
+                            return true;
+                        };
+                        Some(layout)
+                    }
+                    PendingStatus::Ready => {
+                        if !candidate.resume_if_safe(after) {
+                            candidate.metrics.waiting_frames += 1;
+                            return true;
+                        }
+                        None
+                    }
                 }
             };
             let recovering = recovery_layout.is_some();
@@ -1055,6 +1126,7 @@ impl State {
             let cells = layout.cells(candidate.area, GAP);
             candidate.metrics.layouts += 1;
             if cells.len() != candidate.order.len() {
+                candidate.cancel_reason = "cell-count-mismatch";
                 return false;
             }
             for (id, cell) in candidate.neighbor_updates(&cells) {
@@ -1062,6 +1134,7 @@ impl State {
                     || desktops.contains(id.handle()) != Some(true)
                     || desktops.desktop(id.handle()) != Some(desktop)
                 {
+                    candidate.cancel_reason = "context-changed-before-neighbor-command";
                     return false;
                 }
                 let sent_ns = candidate.now_ns();
@@ -1072,7 +1145,10 @@ impl State {
                             candidate.pending.push(id, cell, sent_ns);
                         }
                     }
-                    None => return false,
+                    None => {
+                        candidate.cancel_reason = "neighbor-command-rejected";
+                        return false;
+                    }
                 }
             }
             candidate.submitted(layout, (!recovering).then_some(after));
@@ -3280,8 +3356,11 @@ pub fn run() -> Result<(), String> {
                             unsafe {
                                 IsZoomed(candidate.id.handle()) != 0
                                     || IsIconic(candidate.id.handle()) != 0
-                                    || MonitorFromWindow(candidate.id.handle(), 2) as isize
+                                    || (MonitorFromWindow(candidate.id.handle(), 2) as isize
                                         != candidate.monitor
+                                        && !visible_bounds(candidate.id).is_some_and(|after| {
+                                            candidate.active_is_resizing(after)
+                                        }))
                             }
                         }) =>
                     {
