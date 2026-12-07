@@ -612,6 +612,7 @@ struct State {
     dragging: Option<isize>,
     resize: Option<ResizeSession>,
     finishing_resize: Option<ResizeSession>,
+    // Удерживает только автоматическую раскладку после отказа, не новые ручные жесты.
     boundary_blocks: BTreeMap<(Guid, isize), BTreeSet<WindowId>>,
     dirty: bool,
     layers: layers::NativeLayers,
@@ -696,9 +697,6 @@ impl State {
         if self.is_floating(window.id) {
             return;
         }
-        if self.boundary_blocked(current.desktop, window.monitor, &[window.id]) {
-            return;
-        }
         let Some(interaction_before) = visible_bounds(window.id) else {
             return;
         };
@@ -714,19 +712,15 @@ impl State {
         };
         // Начальная раскладка не становится «подтверждённой» только по факту
         // принятия SetWindowPos: соседи должны действительно занимать ячейки.
-        if let Some((id, cell, actual)) = group
-            .order
-            .iter()
-            .zip(&cells)
-            .filter(|(id, _)| **id != window.id)
-            .find_map(|(&id, &cell)| {
-                let actual = visible_bounds(id);
-                (actual != Some(cell)).then_some((id, cell, actual))
-            })
-        {
-            eprintln!("Organazio: resize-not-started active={:?} reason=initial-neighbor-mismatch id={id:?} target={cell:?} actual={actual:?}", window.id);
+        let Some(restore) = self.resize_start_restore(
+            current.desktop,
+            window,
+            &group.order,
+            &cells,
+            visible_bounds,
+        ) else {
             return;
-        }
+        };
         let mut session = ResizeSession::new(
             window.clone(),
             current,
@@ -738,6 +732,9 @@ impl State {
         );
         session.metrics.full_scans = 1;
         session.interaction_before = interaction_before;
+        if restore {
+            session.request_baseline_restore();
+        }
         session.metrics.integrity_queries = frame.queries();
         self.resize = Some(session);
     }
@@ -776,6 +773,35 @@ impl State {
             })
     }
 
+    fn resize_start_restore(
+        &self,
+        desktop: Guid,
+        window: &Observed,
+        order: &[WindowId],
+        cells: &[Rect],
+        mut bounds: impl FnMut(WindowId) -> Option<Rect>,
+    ) -> Option<bool> {
+        if order.len() != cells.len() {
+            return None;
+        }
+        let retry = self.boundary_blocked(desktop, window.monitor, order);
+        let mut restore = false;
+        for (&id, &cell) in order.iter().zip(cells).filter(|(id, _)| **id != window.id) {
+            let Some(actual) = bounds(id) else {
+                eprintln!("Organazio: resize-not-started active={:?} reason=initial-neighbor-unavailable id={id:?}", window.id);
+                return None;
+            };
+            if actual != cell {
+                if !retry {
+                    eprintln!("Organazio: resize-not-started active={:?} reason=initial-neighbor-mismatch id={id:?} target={cell:?} actual={actual:?}", window.id);
+                    return None;
+                }
+                restore = true;
+            }
+        }
+        Some(restore)
+    }
+
     fn block_resize(&mut self, candidate: &ResizeSession, reason: &str) {
         self.boundary_blocks
             .entry((candidate.snapshot.desktop, candidate.monitor))
@@ -788,7 +814,7 @@ impl State {
             group.layout = candidate.confirmed();
         }
         eprintln!(
-            "Organazio: resize-boundary-blocked monitor={} reason={reason}; use Tile to retry",
+            "Organazio: resize-attempt-stopped monitor={} reason={reason}; automatic layout held, next manual gesture or Tile may retry",
             candidate.monitor
         );
     }
@@ -800,6 +826,12 @@ impl State {
                 source_desktop != desktop || (source_monitor != monitor && !ids.contains(&id))
             });
         self.boundary_blocks.len() != old
+    }
+
+    fn complete_resize(&mut self, candidate: &ResizeSession) {
+        debug_assert!(candidate.final_submitted && !candidate.has_pending());
+        self.retry_boundary(candidate.snapshot.desktop, candidate.monitor, candidate.id);
+        candidate.report(candidate.completion_result());
     }
 
     fn observe_resize(
@@ -928,7 +960,7 @@ impl State {
         let stalled_original = candidate.can_replace_final_wait(status);
         if candidate.boundary_failed || (status == PendingStatus::Stalled && !stalled_original) {
             self.block_resize(&candidate, "final-target-not-confirmed");
-            candidate.report("finished-boundary-blocked");
+            candidate.report("finished-attempt-stopped");
             return;
         }
         if candidate.has_pending() && !stalled_original {
@@ -949,20 +981,24 @@ impl State {
             self.retire_resize(candidate, "active-bounds-unavailable-at-end");
             return;
         };
+        if candidate.awaiting_manual_resize(after) {
+            self.retire_resize(candidate, "move-without-resize-held");
+            return;
+        }
         if !candidate.matches_resize(&current, group, after) {
             self.retire_resize(candidate, "final-context-changed");
             return;
         }
         candidate.context_ready();
         if candidate.final_submitted {
-            candidate.report(candidate.completion_result());
+            self.complete_resize(&candidate);
             return;
         }
         let (layout, fallback) = candidate.final_layout(after, visible_bounds);
         let cells = layout.cells(candidate.area, GAP);
         if cells.len() != candidate.order.len() {
             self.block_resize(&candidate, "final-cell-count-mismatch");
-            candidate.report("finished-boundary-blocked");
+            candidate.report("finished-attempt-stopped");
             return;
         }
         group.layout = layout.clone();
@@ -986,7 +1022,7 @@ impl State {
                 Some((false, _)) => {}
                 None => {
                     self.block_resize(&candidate, "final-command-rejected");
-                    candidate.report("finished-boundary-blocked");
+                    candidate.report("finished-attempt-stopped");
                     return;
                 }
             }
@@ -998,7 +1034,7 @@ impl State {
         if candidate.has_pending() {
             self.finishing_resize = Some(candidate);
         } else {
-            candidate.report(candidate.completion_result());
+            self.complete_resize(&candidate);
         }
     }
 
@@ -1425,7 +1461,9 @@ impl State {
         let Some(window) = current.windows.iter().find(|w| w.id.handle() == foreground) else {
             return;
         };
-        if self.boundary_blocked(current.desktop, window.monitor, &[window.id]) {
+        if self.boundary_blocked(current.desktop, window.monitor, &[window.id])
+            && !matches!(action, Action::Focus(_))
+        {
             return;
         }
         if matches!(action, Action::ToggleFloating | Action::Tile) {

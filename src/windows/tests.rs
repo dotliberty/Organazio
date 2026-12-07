@@ -3,7 +3,7 @@ const CAPTURE_WIDTH: i32 = 1200;
 const CAPTURE_HEIGHT: i32 = 800;
 
 #[test]
-fn boundary_block_follows_participants_across_monitors_until_explicit_retry() {
+fn idle_hold_follows_participants_across_monitors_until_explicit_retry() {
     let mut state = State::new();
     let desktop = Guid::default();
     let other_desktop = Guid { a: 1, ..desktop };
@@ -443,6 +443,49 @@ fn native_resize_boundary_restores_and_continues_on_both_axes_without_activation
                     session.observe_pending(300_000_000, visible_bounds),
                     PendingStatus::Stalled
                 );
+            }
+        }
+        // Уже вышедшее окно тоже допускает возврат; отказ уменьшения не оставляет его снаружи.
+        let outside = if vertical {
+            let delta = area.bottom + 100 - current.bottom;
+            Rect {
+                top: current.top + delta,
+                bottom: current.bottom + delta,
+                ..current
+            }
+        } else {
+            let delta = area.right + 100 - current.right;
+            Rect {
+                left: current.left + delta,
+                right: current.right + delta,
+                ..current
+            }
+        };
+        for accepted in [false, true] {
+            assert!(position_with_access(neighbor.0, outside, &mut frame).is_some());
+            assert_eq!(visible_bounds(neighbor.0), Some(outside));
+            let mut target = current;
+            if vertical {
+                target.bottom = area.bottom - GAP;
+                target.top = target.bottom - if accepted { 400 } else { 200 };
+            } else {
+                target.right = area.right - GAP;
+                target.left = target.right - if accepted { 500 } else { 300 };
+            }
+            let (sent, step) =
+                position_resize_with_access(neighbor.0, target, area, &mut frame).unwrap();
+            assert!(sent);
+            assert_ne!(step, target);
+            let actual = visible_bounds(neighbor.0).unwrap();
+            assert_eq!(contain_translation(area, actual), Containment::Inside);
+            if accepted {
+                assert_eq!(actual, step);
+                let (_, final_step) =
+                    position_resize_with_access(neighbor.0, target, area, &mut frame).unwrap();
+                assert_eq!(final_step, target);
+                assert_eq!(visible_bounds(neighbor.0), Some(target));
+            } else {
+                assert_ne!(actual, step);
             }
         }
         assert_eq!(unsafe { GetForegroundWindow() }, foreground);

@@ -170,6 +170,7 @@ pub(super) struct ResizeSession {
     boundary_attempted: BTreeSet<WindowId>,
     boundary_input: Option<Rect>,
     boundary_restoring: bool,
+    manual_restore: bool,
     intermediate_layout: Option<(GridLayout, Option<Rect>)>,
     final_stage: Option<(GridLayout, bool)>,
     boundary_tightened: bool,
@@ -230,6 +231,7 @@ impl ResizeSession {
             boundary_attempted: BTreeSet::new(),
             boundary_input: None,
             boundary_restoring: false,
+            manual_restore: false,
             intermediate_layout: None,
             final_stage: None,
             boundary_tightened: false,
@@ -489,6 +491,23 @@ impl ResizeSession {
         self.confirmed_layout.clone()
     }
 
+    pub fn request_baseline_restore(&mut self) {
+        self.manual_restore = true;
+        self.boundary_stop = true;
+        self.boundary_rebase = true;
+        self.record_transition(
+            self.now_ns(),
+            "manual-baseline-restore",
+            "new-gesture",
+            "confirmed-rebase",
+            Vec::new(),
+        );
+    }
+
+    pub fn awaiting_manual_resize(&self, input: Rect) -> bool {
+        self.manual_restore && !self.active_is_resizing(input)
+    }
+
     pub fn needs_rebase(&self) -> bool {
         self.boundary_rebase
     }
@@ -530,6 +549,7 @@ impl ResizeSession {
     }
 
     pub fn begin_final(&mut self, fallback: bool) {
+        self.manual_restore = false;
         self.intermediate_layout = None;
         if self.boundary_rebase {
             self.rollback_pending = true;
@@ -568,6 +588,9 @@ impl ResizeSession {
 
     pub fn prepare_recovery(&mut self, after: Rect) -> Option<GridLayout> {
         self.observed_input = after;
+        if self.awaiting_manual_resize(after) {
+            return None;
+        }
         if self.boundary_stop {
             if self.boundary_failed
                 || (self.has_pending() && !self.boundary_rebase)
@@ -602,6 +625,7 @@ impl ResizeSession {
                 gate.mark_attempted();
             }
             self.boundary_restoring = true;
+            self.manual_restore = false;
             self.intermediate_layout = None;
             self.submitted_layout = None;
             self.promotion = self.confirmed_promotion;
@@ -972,6 +996,131 @@ impl Drop for ResizeSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopped_attempt_holds_idle_but_next_manual_gesture_restores_and_continues() {
+        let mut state = State::new();
+        let mut failed = session(2);
+        failed.boundary_failed = true;
+        state.retire_resize(failed, "synthetic-failure");
+        let mut retry = session(2);
+        let window = Observed {
+            id: retry.id,
+            monitor: retry.monitor,
+            area: retry.area,
+        };
+        let cells = retry.confirmed().cells(retry.area, GAP);
+        let mismatched = Rect {
+            bottom: cells[1].bottom - 10,
+            ..cells[1]
+        };
+        assert!(state.boundary_blocked(retry.snapshot.desktop, retry.monitor, &retry.order));
+        assert_eq!(
+            state.resize_start_restore(
+                retry.snapshot.desktop,
+                &window,
+                &retry.order,
+                &cells,
+                |_| Some(mismatched)
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            state.resize_start_restore(
+                retry.snapshot.desktop,
+                &window,
+                &retry.order,
+                &cells,
+                |_| None
+            ),
+            None
+        );
+        assert_eq!(
+            State::new().resize_start_restore(
+                retry.snapshot.desktop,
+                &window,
+                &retry.order,
+                &cells,
+                |_| Some(mismatched)
+            ),
+            None
+        );
+        retry.request_baseline_restore();
+        let moved = Rect {
+            left: retry.before.left + 20,
+            right: retry.before.right + 20,
+            ..retry.before
+        };
+        assert!(retry.awaiting_manual_resize(moved));
+        assert!(retry.prepare_recovery(moved).is_none());
+        let input = Rect {
+            right: retry.before.right + 200,
+            ..retry.before
+        };
+        let restore = retry
+            .prepare_recovery(input)
+            .expect("новый жест допускает одну попытку без Tile");
+        assert!(retry.prepare_recovery(input).is_none());
+        for (id, cell) in retry.neighbor_updates(&cells) {
+            retry.pending.push(id, cell, 10);
+        }
+        retry.submitted(restore, None);
+        assert!(retry.prepare_recovery(input).is_none());
+        acknowledge(&mut retry, 11, &cells);
+        assert!(!retry.boundary_stop);
+        assert!(!retry.blocks_on_cancel());
+        assert!(retry.resume_if_safe(input));
+        // Hold снимается не при старте и не при промежуточном ACK, а после успешного финала.
+        assert!(!state.boundary_blocks.is_empty());
+        retry.begin_final(true);
+        for (&id, &cell) in retry.order.clone().iter().zip(&cells) {
+            retry.pending.push(id, cell, 12);
+        }
+        assert!(!state.boundary_blocks.is_empty());
+        acknowledge(&mut retry, 13, &cells);
+        state.complete_resize(&retry);
+        assert!(state.boundary_blocks.is_empty());
+    }
+
+    #[test]
+    fn refused_manual_baseline_stops_only_that_attempt_and_never_resubmits() {
+        let mut retry = session(2);
+        retry.request_baseline_restore();
+        let input = Rect {
+            right: retry.before.right + 10,
+            ..retry.before
+        };
+        let cells = retry.confirmed().cells(retry.area, GAP);
+        let restore = retry.prepare_recovery(input).unwrap();
+        let refused = Rect {
+            bottom: cells[1].bottom - 10,
+            ..cells[1]
+        };
+        for (id, cell) in retry.neighbor_updates(&cells) {
+            retry.pending.push(id, cell, 0);
+        }
+        retry.submitted(restore, None);
+        retry.observe_pending(300_000_000, |_| Some(refused));
+        retry.protect_bounds(300_000_000, |_| {
+            panic!("нет коррекций или повторов baseline")
+        });
+        assert!(retry.blocks_on_cancel());
+        assert!(retry.prepare_recovery(input).is_none());
+        let mut state = State::new();
+        state.retire_resize(retry, "synthetic-baseline-refused");
+        let next = session(2);
+        let window = Observed {
+            id: next.id,
+            monitor: next.monitor,
+            area: next.area,
+        };
+        assert_eq!(
+            state.resize_start_restore(next.snapshot.desktop, &window, &next.order, &cells, |_| {
+                Some(refused)
+            }),
+            Some(true)
+        );
+    }
 
     fn repeated_boundary() -> (ResizeSession, Rect, Vec<Rect>, Rect, Rect) {
         let mut candidate = session(2);

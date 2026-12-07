@@ -31,13 +31,15 @@ pub fn guarded_resize_step(area: Rect, current: Rect, target: Rect) -> Option<Re
     if fits {
         return Some(target);
     }
-    if contain_translation(area, current) != Containment::Inside {
-        return None;
-    }
+    let anchor = match contain_translation(area, current) {
+        Containment::Inside => current,
+        Containment::Move(contained) => contained,
+        Containment::CannotFit => return None,
+    };
     let step = Rect {
-        right: current.left + current.width().min(target.width()),
-        bottom: current.top + current.height().min(target.height()),
-        ..current
+        right: anchor.left + current.width().min(target.width()),
+        bottom: anchor.top + current.height().min(target.height()),
+        ..anchor
     };
     (step != current).then_some(step)
 }
@@ -114,6 +116,100 @@ pub fn contain_translation(area: Rect, actual: Rect) -> Containment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_return_of_outside_active_uses_a_safe_intermediate_anchor() {
+        let area = Rect {
+            left: 0,
+            top: 32,
+            right: 2560,
+            bottom: 1440,
+        };
+        let current = Rect {
+            left: 6,
+            top: 162,
+            right: 1274,
+            bottom: 1552,
+        };
+        let target = Rect {
+            left: 6,
+            top: 847,
+            right: 1274,
+            bottom: 1434,
+        };
+        let step = guarded_resize_step(area, current, target)
+            .expect("помещающееся окно должно допускать безопасное восстановление");
+        assert_ne!(step, target);
+        assert_eq!(step.top, 50);
+        assert_eq!(step.height(), target.height());
+        let rejected = Rect {
+            right: step.left + current.width(),
+            bottom: step.top + current.height(),
+            ..step
+        };
+        assert_eq!(contain_translation(area, rejected), Containment::Inside);
+        assert_eq!(guarded_resize_step(area, step, target), Some(target));
+    }
+
+    #[test]
+    fn outside_recovery_covers_four_edges_and_keeps_impossible_sizes_rejected() {
+        let area = Rect {
+            left: -1000,
+            top: -800,
+            right: 0,
+            bottom: 0,
+        };
+        let target = Rect {
+            left: -200,
+            top: -200,
+            right: 0,
+            bottom: 0,
+        };
+        for current in [
+            Rect {
+                left: -1100,
+                top: -700,
+                right: -300,
+                bottom: -100,
+            },
+            Rect {
+                left: -700,
+                top: -700,
+                right: 100,
+                bottom: -100,
+            },
+            Rect {
+                left: -900,
+                top: -900,
+                right: -100,
+                bottom: -300,
+            },
+            Rect {
+                left: -900,
+                top: -500,
+                right: -100,
+                bottom: 100,
+            },
+        ] {
+            let step = guarded_resize_step(area, current, target).unwrap();
+            let rejected = Rect {
+                right: step.left + current.width(),
+                bottom: step.top + current.height(),
+                ..step
+            };
+            assert_eq!(contain_translation(area, step), Containment::Inside);
+            assert_eq!(contain_translation(area, rejected), Containment::Inside);
+            assert_eq!(guarded_resize_step(area, step, target), Some(target));
+        }
+        let too_wide = Rect {
+            left: -1001,
+            ..area
+        };
+        let too_tall = Rect { top: -801, ..area };
+        for current in [too_wide, too_tall] {
+            assert!(guarded_resize_step(area, current, target).is_none());
+        }
+    }
 
     #[test]
     fn risky_shrink_is_confirmed_before_translation_on_both_axes() {
