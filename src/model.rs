@@ -493,6 +493,43 @@ impl GridLayout {
                 } else {
                     index
                 };
+                let cells = strip.remainder.cells(remaining, gap);
+                let Some(cell) = cells.get(local) else {
+                    return false;
+                };
+                let (touches, length, delta, opposite, changed) = match strip.side {
+                    Direction::Left => (
+                        cell.left == remaining.left + gap,
+                        area.width(),
+                        i64::from(after.left) - i64::from(before.left),
+                        i64::from(after.right) - i64::from(before.right),
+                        (i64::from(after.width()) - i64::from(before.width())).abs() > 1,
+                    ),
+                    Direction::Right => (
+                        cell.right == remaining.right - gap,
+                        area.width(),
+                        i64::from(after.right) - i64::from(before.right),
+                        i64::from(after.left) - i64::from(before.left),
+                        (i64::from(after.width()) - i64::from(before.width())).abs() > 1,
+                    ),
+                    Direction::Up => (
+                        cell.top == remaining.top + gap,
+                        area.height(),
+                        i64::from(after.top) - i64::from(before.top),
+                        i64::from(after.bottom) - i64::from(before.bottom),
+                        (i64::from(after.height()) - i64::from(before.height())).abs() > 1,
+                    ),
+                    Direction::Down => (
+                        cell.bottom == remaining.bottom - gap,
+                        area.height(),
+                        i64::from(after.bottom) - i64::from(before.bottom),
+                        i64::from(after.top) - i64::from(before.top),
+                        (i64::from(after.height()) - i64::from(before.height())).abs() > 1,
+                    ),
+                };
+                if touches && changed && delta.abs() > opposite.abs() {
+                    return move_seam(&mut strip.weights, length, 1, delta, gap);
+                }
                 return strip.remainder.resize(remaining, local, before, after, gap);
             }
             let (length, delta) = match strip.side {
@@ -1056,6 +1093,56 @@ mod tests {
             layout.promotion_direction(area, 99, cells[0], moved, 6),
             None
         );
+    }
+
+    #[test]
+    fn remainder_moves_strip_boundary_from_every_side() {
+        let area = Rect {
+            left: -1200,
+            top: -900,
+            right: 0,
+            bottom: 0,
+        };
+        for side in [
+            Direction::Left,
+            Direction::Right,
+            Direction::Up,
+            Direction::Down,
+        ] {
+            let mut initial = GridLayout::new(3);
+            let original = initial.cells(area, 6);
+            assert!(initial.promote(area, 0, side, original[0], 6));
+            let cells = initial.cells(area, 6);
+            for index in [1, 2] {
+                for delta in [-40, 40] {
+                    let mut after = cells[index];
+                    match side {
+                        Direction::Left => after.left += delta,
+                        Direction::Right => after.right += delta,
+                        Direction::Up => after.top += delta,
+                        Direction::Down => after.bottom += delta,
+                    }
+                    assert_eq!(
+                        initial.promotion_direction(area, index, cells[index], after, 6),
+                        None
+                    );
+                    let mut resized = initial.clone();
+                    assert!(resized.resize(area, index, cells[index], after, 6));
+                    let result = resized.cells(area, 6);
+                    assert_ne!(result[0], cells[0], "{side:?}, slot {index}");
+                    match side {
+                        Direction::Left => assert_eq!(result[0].right, cells[0].right + delta),
+                        Direction::Right => assert_eq!(result[0].left, cells[0].left + delta),
+                        Direction::Up => assert_eq!(result[0].bottom, cells[0].bottom + delta),
+                        Direction::Down => assert_eq!(result[0].top, cells[0].top + delta),
+                    }
+                }
+                let mut moved = cells[index];
+                moved.left += 20;
+                moved.right += 20;
+                assert!(!initial.clone().resize(area, index, cells[index], moved, 6));
+            }
+        }
     }
 
     #[test]
