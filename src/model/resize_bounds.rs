@@ -17,7 +17,8 @@ pub struct ResizeLimit {
 }
 
 impl ResizeLimit {
-    pub fn remember(&mut self, failed: Rect, safe: Rect) {
+    pub fn remember(&mut self, failed: Rect, safe: Rect) -> bool {
+        let previous = (self.lower, self.upper);
         let failed = [failed.left, failed.top, failed.right, failed.bottom];
         let edges = [safe.left, safe.top, safe.right, safe.bottom];
         for i in 0..4 {
@@ -28,6 +29,7 @@ impl ResizeLimit {
             }
         }
         self.safe = Some(safe);
+        previous != (self.lower, self.upper)
     }
 
     pub fn apply(&self, input: Rect) -> Rect {
@@ -100,12 +102,12 @@ mod tests {
                     rect
                 };
                 let mut limit = ResizeLimit::default();
-                limit.remember(change(delta), safe);
+                assert!(limit.remember(change(delta), safe));
                 for further in [delta / 2, delta, delta * 2] {
                     assert_eq!(limit.apply(change(further)), safe);
                 }
                 assert_eq!(limit.apply(change(-delta)), change(-delta));
-                limit.remember(change(delta + delta.signum()), safe);
+                assert!(!limit.remember(change(delta + delta.signum()), safe));
                 assert_eq!(limit.apply(change(delta)), safe);
                 assert_eq!(ResizeLimit::default().apply(change(delta)), change(delta));
             }

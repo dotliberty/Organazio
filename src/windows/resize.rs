@@ -170,6 +170,10 @@ pub(super) struct ResizeSession {
     boundary_attempted: BTreeSet<WindowId>,
     boundary_input: Option<Rect>,
     boundary_restoring: bool,
+    boundary_tightened: bool,
+    boundary_rebase: bool,
+    rollback_pending: bool,
+    rebase_windows: BTreeSet<WindowId>,
     limit: ResizeLimit,
     pub final_submitted: bool,
     pub final_fallback: bool,
@@ -224,6 +228,10 @@ impl ResizeSession {
             boundary_attempted: BTreeSet::new(),
             boundary_input: None,
             boundary_restoring: false,
+            boundary_tightened: false,
+            boundary_rebase: false,
+            rollback_pending: false,
+            rebase_windows: BTreeSet::new(),
             limit: ResizeLimit::default(),
             final_submitted: false,
             final_fallback: false,
@@ -293,7 +301,7 @@ impl ResizeSession {
             self.boundary_stop = true;
             let failed = self.last_bounds.unwrap_or(self.before);
             self.boundary_input = Some(failed);
-            self.limit.remember(failed, self.confirmed_input);
+            self.boundary_tightened = self.limit.remember(failed, self.confirmed_input);
             self.recovery = Some(RecoveryGate::new(failed, self.confirmed_input));
             self.record_transition(
                 now_ns,
@@ -327,6 +335,10 @@ impl ResizeSession {
             );
         }
         self.pending_status = status;
+        if status == PendingStatus::Ready && self.rollback_pending {
+            self.rollback_pending = false;
+            self.rebase_windows.clear();
+        }
         if status == PendingStatus::Ready && self.boundary_restoring {
             self.boundary_stop = false;
             self.boundary_restoring = false;
@@ -366,7 +378,20 @@ impl ResizeSession {
         now_ns: u64,
         mut correct: impl FnMut(WindowId) -> Option<Rect>,
     ) {
-        if !self.boundary_stop || self.boundary_failed {
+        if !self.boundary_stop || self.boundary_failed || self.boundary_rebase {
+            return;
+        }
+        if self.rollback_pending {
+            if self.pending_status == PendingStatus::Stalled {
+                self.boundary_failed = true;
+                self.record_transition(
+                    now_ns,
+                    "boundary-rollback-failed",
+                    "rollback",
+                    "blocked",
+                    self.target_trace(),
+                );
+            }
             return;
         }
         let mut sent = false;
@@ -386,7 +411,15 @@ impl ResizeSession {
                 Containment::CannotFit => self.boundary_failed = true,
                 Containment::Move(_) => {
                     if !self.boundary_attempted.insert(target.id) {
-                        self.boundary_failed = true;
+                        if self.boundary_tightened
+                            && !self.boundary_restoring
+                            && !(self.final_submitted && self.final_fallback)
+                        {
+                            self.boundary_rebase = true;
+                            self.rebase_windows.insert(target.id);
+                        } else {
+                            self.boundary_failed = true;
+                        }
                         continue;
                     }
                     let Some(safe) = correct(target.id) else {
@@ -406,10 +439,10 @@ impl ResizeSession {
                 }
             }
         }
-        if !sent && self.pending_status == PendingStatus::Stalled {
+        if !sent && !self.boundary_rebase && self.pending_status == PendingStatus::Stalled {
             self.boundary_failed = true;
         }
-        if sent || self.boundary_failed {
+        if sent || self.boundary_failed || self.boundary_rebase {
             if sent {
                 self.pending_status = PendingStatus::Waiting;
                 // После коррекции финальная раскладка тоже должна быть отправлена и проверена заново.
@@ -428,12 +461,16 @@ impl ResizeSession {
                 now_ns,
                 if self.boundary_failed {
                     "boundary-return-failed"
+                } else if self.boundary_rebase {
+                    "boundary-rebase-required"
                 } else {
                     "boundary-return-submitted"
                 },
                 "boundary-stop",
                 if self.boundary_failed {
                     "blocked"
+                } else if self.boundary_rebase {
+                    "confirmed-rebase"
                 } else {
                     "boundary-return"
                 },
@@ -444,6 +481,10 @@ impl ResizeSession {
 
     pub fn confirmed(&self) -> GridLayout {
         self.confirmed_layout.clone()
+    }
+
+    pub fn needs_rebase(&self) -> bool {
+        self.boundary_rebase
     }
 
     pub fn blocks_on_cancel(&self) -> bool {
@@ -483,6 +524,11 @@ impl ResizeSession {
     }
 
     pub fn begin_final(&mut self, fallback: bool) {
+        if self.boundary_rebase {
+            self.rollback_pending = true;
+        }
+        self.boundary_rebase = false;
+        self.boundary_tightened = false;
         // Финальная партия заменяет ожидание старой, но не отменяет команды в Windows.
         self.pending.targets.clear();
         self.submitted_layout = None;
@@ -516,7 +562,10 @@ impl ResizeSession {
     pub fn prepare_recovery(&mut self, after: Rect) -> Option<GridLayout> {
         self.observed_input = after;
         if self.boundary_stop {
-            if self.boundary_failed || self.has_pending() || self.boundary_restoring {
+            if self.boundary_failed
+                || (self.has_pending() && !self.boundary_rebase)
+                || self.boundary_restoring
+            {
                 return None;
             }
             let returned = self
@@ -527,6 +576,20 @@ impl ResizeSession {
                     && after == self.confirmed_input);
             if !returned {
                 return None;
+            }
+            if self.boundary_rebase {
+                self.record_transition(
+                    self.now_ns(),
+                    "boundary-rebase-prepared",
+                    "confirmed-rebase",
+                    "boundary-restoring",
+                    self.target_trace(),
+                );
+                self.pending.targets.clear();
+                self.pending_status = PendingStatus::Ready;
+                self.boundary_rebase = false;
+                self.boundary_tightened = false;
+                self.rollback_pending = true;
             }
             if let Some(gate) = &mut self.recovery {
                 gate.mark_attempted();
@@ -840,11 +903,9 @@ impl ResizeSession {
     pub fn monitor_may_differ(&self, id: WindowId, after: Rect) -> bool {
         (id == self.id && self.active_is_resizing(after))
             || (self.boundary_stop
-                && self
-                    .pending
-                    .targets
-                    .iter()
-                    .any(|target| target.id == id && target.corrective))
+                && self.pending.targets.iter().any(|target| {
+                    target.id == id && (target.corrective || self.rebase_windows.contains(&id))
+                }))
     }
 }
 
@@ -857,6 +918,128 @@ impl Drop for ResizeSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn repeated_boundary() -> (ResizeSession, Rect, Vec<Rect>, Rect, Rect) {
+        let mut candidate = session(2);
+        let safe = candidate.before;
+        let first = Rect {
+            right: safe.right + 400,
+            ..safe
+        };
+        let first_cells = submit(&mut candidate, first, 0);
+        let outside = Rect {
+            right: first_cells[1].left + 450,
+            ..first_cells[1]
+        };
+        let Containment::Move(returned) = contain_translation(candidate.area, outside) else {
+            unreachable!()
+        };
+        candidate.observe_pending(1, |_| Some(outside));
+        candidate.protect_bounds(1, |_| Some(returned));
+        candidate.observe_pending(2, |_| Some(returned));
+        let restore = candidate.prepare_recovery(safe).unwrap();
+        let original = restore.cells(candidate.area, GAP);
+        for (id, cell) in candidate.neighbor_updates(&original) {
+            candidate.pending.push(id, cell, 3);
+        }
+        candidate.submitted(restore, None);
+        acknowledge(&mut candidate, 4, &original);
+        let new_safe = Rect {
+            right: safe.right - 100,
+            ..safe
+        };
+        let good = submit(&mut candidate, new_safe, 5);
+        acknowledge(&mut candidate, 6, &good);
+        let second = Rect {
+            right: safe.right - 20,
+            ..safe
+        };
+        let targets = submit(&mut candidate, second, 7);
+        let second_outside = Rect {
+            right: targets[1].left + 650,
+            ..targets[1]
+        };
+        candidate.observe_pending(8, |_| Some(second_outside));
+        candidate.protect_bounds(8, |_| panic!("вторая translation запрещена"));
+        (candidate, new_safe, good, second, second_outside)
+    }
+
+    #[test]
+    fn stricter_second_failure_restores_confirmed_grid_without_second_translation() {
+        let (mut candidate, new_safe, good, second, _) = repeated_boundary();
+        assert!(
+            !candidate.boundary_failed,
+            "новое сужение должно разрешать возврат к подтверждённой сетке, не блокировать группу"
+        );
+        let restore = candidate
+            .prepare_recovery(new_safe)
+            .expect("rollback после строгого сужения");
+        for (id, cell) in candidate.neighbor_updates(&good) {
+            candidate.pending.push(id, cell, 9);
+        }
+        candidate.submitted(restore, None);
+        acknowledge(&mut candidate, 10, &good);
+        assert!(!candidate.boundary_stop);
+        assert!(!candidate.blocks_on_cancel());
+        assert_eq!(candidate.boundary_attempted.len(), 1);
+        assert_eq!(candidate.layout_at(second).cells(candidate.area, GAP), good);
+        assert!(candidate.neighbor_updates(&good).is_empty());
+    }
+
+    #[test]
+    fn rebase_waits_for_safe_input_sends_once_and_failed_baseline_cannot_loop() {
+        let (mut candidate, safe, good, unsafe_input, outside) = repeated_boundary();
+        assert!(candidate.needs_rebase());
+        for now in [10, 300_000_000, 600_000_000] {
+            candidate.observe_pending(now, |_| Some(outside));
+            candidate.protect_bounds(now, |_| panic!("нет второй translation"));
+            assert!(!candidate.boundary_failed);
+            assert!(candidate.prepare_recovery(unsafe_input).is_none());
+        }
+        let restore = candidate.prepare_recovery(safe).unwrap();
+        assert!(!candidate.needs_rebase());
+        assert!(candidate.prepare_recovery(safe).is_none());
+        for (id, cell) in candidate.neighbor_updates(&good) {
+            candidate.pending.push(id, cell, 700_000_000);
+        }
+        candidate.submitted(restore, None);
+        candidate.observe_pending(710_000_000, |_| Some(outside));
+        candidate.protect_bounds(710_000_000, |_| panic!("ожидаем отправленный baseline"));
+        assert!(!candidate.boundary_failed);
+        candidate.observe_pending(1_000_000_000, |_| Some(outside));
+        candidate.protect_bounds(1_000_000_000, |_| panic!("baseline не повторяется"));
+        assert!(candidate.blocks_on_cancel());
+        assert!(candidate.prepare_recovery(safe).is_none());
+        assert_eq!(candidate.boundary_attempted.len(), 1);
+    }
+
+    #[test]
+    fn release_and_late_reply_consume_rebase_without_old_wait_blocking_finalization() {
+        for late_reply in [false, true] {
+            let (mut candidate, _, good, unsafe_input, outside) = repeated_boundary();
+            if late_reply {
+                let accepted = candidate.pending.targets[0].target;
+                candidate.observe_pending(9, |_| Some(accepted));
+                assert!(!candidate.has_pending());
+            }
+            assert!(candidate.needs_rebase());
+            let (layout, fallback) = candidate.final_layout(unsafe_input, |_| Some(outside));
+            assert!(fallback);
+            assert_eq!(layout.cells(candidate.area, GAP), good);
+            candidate.begin_final(fallback);
+            assert!(!candidate.needs_rebase());
+            for (&id, &cell) in candidate.order.clone().iter().zip(&good) {
+                candidate.pending.push(id, cell, 10);
+            }
+            acknowledge(&mut candidate, 11, &good);
+            assert!(!candidate.rollback_pending);
+            assert!(!candidate.blocks_on_cancel());
+            assert!(candidate.final_submitted);
+            let mut state = State::new();
+            state.retire_resize(candidate, "synthetic-end");
+            assert!(state.boundary_blocks.is_empty());
+        }
+    }
 
     #[test]
     fn monitor_exception_for_returning_neighbor_expires_with_its_pending_command() {

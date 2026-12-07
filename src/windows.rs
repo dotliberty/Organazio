@@ -925,9 +925,10 @@ impl State {
             self.finishing_resize = Some(candidate);
             return;
         }
-        let stalled_original = status == PendingStatus::Stalled
-            && !candidate.boundary_stop
-            && !candidate.final_submitted;
+        let stalled_original = candidate.needs_rebase()
+            || (status == PendingStatus::Stalled
+                && !candidate.boundary_stop
+                && !candidate.final_submitted);
         if candidate.boundary_failed || (status == PendingStatus::Stalled && !stalled_original) {
             self.block_resize(&candidate, "final-target-not-confirmed");
             candidate.report("finished-boundary-blocked");

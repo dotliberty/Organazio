@@ -106,6 +106,11 @@ struct BoundaryWindowPos {
     flags: u32,
 }
 
+static BOUNDARY_DYNAMIC_HWND: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
+static BOUNDARY_MIN_WIDTH: AtomicU32 = AtomicU32::new(480);
+static BOUNDARY_MIN_HEIGHT: AtomicU32 = AtomicU32::new(360);
+
 unsafe extern "system" fn boundary_test_proc(
     hwnd: Hwnd,
     message: u32,
@@ -116,8 +121,19 @@ unsafe extern "system" fn boundary_test_proc(
         // SAFETY: WM_WINDOWPOSCHANGING предоставляет изменяемый WINDOWPOS.
         let position = unsafe { &mut *(lparam as *mut BoundaryWindowPos) };
         if position.flags & 0x0001 == 0 {
-            position.width = position.width.max(480);
-            position.height = position.height.max(360);
+            let dynamic = BOUNDARY_DYNAMIC_HWND.load(Ordering::Acquire) == hwnd as isize;
+            let width = if dynamic {
+                BOUNDARY_MIN_WIDTH.load(Ordering::Relaxed) as i32
+            } else {
+                480
+            };
+            let height = if dynamic {
+                BOUNDARY_MIN_HEIGHT.load(Ordering::Relaxed) as i32
+            } else {
+                360
+            };
+            position.width = position.width.max(width);
+            position.height = position.height.max(height);
         }
         return 0;
     }
@@ -182,8 +198,16 @@ fn native_resize_boundary_restores_and_continues_on_both_axes_without_activation
     };
     let active = create();
     let neighbor = create();
+    struct ResetDynamic;
+    impl Drop for ResetDynamic {
+        fn drop(&mut self) {
+            BOUNDARY_DYNAMIC_HWND.store(0, Ordering::Release);
+        }
+    }
+    let _reset = ResetDynamic;
     let foreground = unsafe { GetForegroundWindow() };
     for vertical in [false, true] {
+        BOUNDARY_DYNAMIC_HWND.store(0, Ordering::Release);
         let mut initial = GridLayout::new(2);
         if vertical {
             let top_half = Rect {
@@ -299,6 +323,61 @@ fn native_resize_boundary_restores_and_continues_on_both_axes_without_activation
         assert_eq!(
             session.observe_pending(7, visible_bounds),
             PendingStatus::Ready
+        );
+        // Минимум этого собственного соседа меняется: старая безопасная область уже недостаточна.
+        BOUNDARY_MIN_WIDTH.store(
+            if vertical {
+                480
+            } else {
+                (continued_cells[1].width() - 20) as u32
+            },
+            Ordering::Relaxed,
+        );
+        BOUNDARY_MIN_HEIGHT.store(
+            if vertical {
+                (continued_cells[1].height() - 20) as u32
+            } else {
+                360
+            },
+            Ordering::Relaxed,
+        );
+        BOUNDARY_DYNAMIC_HWND.store(neighbor.0.hwnd, Ordering::Release);
+        let mut second_failed = safe_input;
+        if vertical {
+            second_failed.bottom -= 20;
+        } else {
+            second_failed.right -= 20;
+        }
+        assert!(position_with_access(active.0, second_failed, &mut frame).is_some());
+        let second_layout = session.layout_at(second_failed);
+        let second_cells = second_layout.cells(area, GAP);
+        for (id, cell) in session.neighbor_updates(&second_cells) {
+            if position_with_access(id, cell, &mut frame) == Some(true) {
+                session.pending.push(id, cell, 8);
+            }
+        }
+        session.submitted(second_layout, Some(second_failed));
+        session.observe_pending(9, visible_bounds);
+        session.protect_bounds(9, |_| panic!("вторая translation не разрешена"));
+        assert!(session.needs_rebase());
+        assert!(!session.boundary_failed);
+        assert!(position_with_access(active.0, allowed, &mut frame).is_some());
+        let restore = session.prepare_recovery(allowed).unwrap();
+        for (id, cell) in session.neighbor_updates(&continued_cells) {
+            if position_with_access(id, cell, &mut frame) == Some(true) {
+                session.pending.push(id, cell, 10);
+            }
+        }
+        session.submitted(restore, None);
+        assert_eq!(
+            session.observe_pending(11, visible_bounds),
+            PendingStatus::Ready
+        );
+        assert!(!session.boundary_stop);
+        assert_eq!(corrections, 1, "бюджет translation не увеличен");
+        assert_eq!(
+            session.layout_at(second_failed).cells(area, GAP),
+            continued_cells
         );
         let (finished, fallback) = session.final_layout(allowed, visible_bounds);
         assert!(!fallback);
