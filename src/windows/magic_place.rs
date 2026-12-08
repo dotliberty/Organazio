@@ -4,10 +4,14 @@ use super::*;
 use crate::model::magic_place as geometry;
 use std::sync::mpsc::Receiver;
 
+#[path = "magic_empty.rs"]
+mod empty;
+
 const WM_MAGIC: u32 = 0x8005;
 const CLASS: &str = "Organazio.MagicPlace.1";
 const RESTORE: usize = 1;
 const ADD: usize = 4;
+const BLANK: usize = 5;
 const PERSONAL: usize = 10000;
 
 struct Gesture {
@@ -36,8 +40,22 @@ struct Placement {
     final_step: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum BoardKey {
+    Owner(WindowId),
+    Empty(Guid, isize),
+}
+
+impl BoardKey {
+    fn owner(self) -> Option<WindowId> {
+        match self {
+            Self::Owner(id) => Some(id),
+            Self::Empty(..) => None,
+        }
+    }
+}
+
 struct Reservation {
-    owner: WindowId,
     desktop: Guid,
     monitor: isize,
     area: Rect,
@@ -52,9 +70,19 @@ struct Reservation {
     panel: MagicPanel,
 }
 
+impl Reservation {
+    fn holds(&self, id: WindowId) -> bool {
+        self.guest == Some(id)
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.launch.pid == id.pid && !p.before.contains(&id))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct MagicPlaces {
-    places: BTreeMap<WindowId, Reservation>,
+    places: BTreeMap<BoardKey, Reservation>,
     gesture: Option<Gesture>,
     catalog: Option<Receiver<Vec<App>>>,
     apps: Vec<App>,
@@ -63,13 +91,16 @@ pub(super) struct MagicPlaces {
 }
 
 impl MagicPlaces {
+    fn held_boards(&self) -> BTreeSet<BoardKey> {
+        self.places
+            .iter()
+            .filter(|(_, r)| r.guest.is_some() || r.pending.is_some())
+            .map(|(&key, _)| key)
+            .collect()
+    }
+
     pub(super) fn excludes(&self, id: WindowId) -> bool {
-        self.places.values().any(|r| {
-            r.guest == Some(id)
-                || r.pending
-                    .as_ref()
-                    .is_some_and(|p| p.launch.pid == id.pid && !p.before.contains(&id))
-        })
+        self.places.values().any(|r| r.holds(id))
     }
 
     pub(super) fn cancel_gesture(&mut self) {
@@ -78,21 +109,18 @@ impl MagicPlaces {
 
     pub(super) fn release_window(&mut self, hwnd: isize) -> bool {
         let old = self.places.len();
-        self.places
-            .retain(|_, r| r.owner.hwnd != hwnd && !r.guest.is_some_and(|id| id.hwnd == hwnd));
+        self.places.retain(|key, r| {
+            !key.owner().is_some_and(|id| id.hwnd == hwnd)
+                && !r.guest.is_some_and(|id| id.hwnd == hwnd)
+        });
         self.places.len() != old
     }
 
     pub(super) fn target(&self, id: WindowId, cell: Rect) -> Rect {
         self.places
-            .get(&id)
+            .get(&BoardKey::Owner(id))
             .filter(|r| r.slot == cell)
             .map_or(cell, |r| r.owner_rect)
-    }
-
-    fn release_group(&mut self, desktop: Guid, monitor: isize) {
-        self.places
-            .retain(|_, r| r.desktop != desktop || r.monitor != monitor);
     }
 
     fn ensure_catalog(&mut self) {
@@ -124,7 +152,7 @@ impl State {
         if self.boundary_blocked(current.desktop, window.monitor, &group.order) {
             return false;
         }
-        if let Some(reservation) = self.magic.places.get(&window.id) {
+        if let Some(reservation) = self.magic.places.get(&BoardKey::Owner(window.id)) {
             self.magic.gesture = Some(Gesture {
                 owner: window.id,
                 desktop: current.desktop,
@@ -143,17 +171,6 @@ impl State {
             });
             return true;
         }
-        if self
-            .magic
-            .places
-            .values()
-            .any(|r| r.desktop == key.0 && r.monitor == key.1)
-        {
-            // Сложную смену швов не смешиваем с сохранённым резервом.
-            self.magic.release_group(key.0, key.1);
-            self.dirty = true;
-            return true;
-        }
         let Some(index) = group.order.iter().position(|&id| id == window.id) else {
             return false;
         };
@@ -164,7 +181,9 @@ impl State {
             return false;
         }
         if group.order.iter().zip(&cells).any(|(&id, &cell)| {
-            id != window.id && !visible_bounds(id).is_some_and(|actual| bounds_match(actual, cell))
+            id != window.id
+                && !visible_bounds(id)
+                    .is_some_and(|actual| bounds_match(actual, self.magic.target(id, cell)))
         }) {
             return false;
         }
@@ -242,6 +261,7 @@ impl State {
         if gesture.owner.hwnd != hwnd {
             return false;
         }
+        let key = BoardKey::Owner(gesture.owner);
         let Some(after) = visible_bounds(gesture.owner) else {
             return gesture.latched;
         };
@@ -258,12 +278,12 @@ impl State {
             return false;
         }
         if !self.magic_context(&gesture, desktops) {
-            self.magic.places.remove(&gesture.owner);
+            self.magic.places.remove(&key);
             return true;
         }
         // Полный свежий снимок, а не только сохранённый порядок State.
         let Some(current) = snapshot(desktops) else {
-            self.magic.places.remove(&gesture.owner);
+            self.magic.places.remove(&key);
             return true;
         };
         let ids: BTreeSet<_> = current
@@ -277,7 +297,7 @@ impl State {
             .map(|w| w.id)
             .collect();
         if current.desktop != gesture.desktop || ids != gesture.order.iter().copied().collect() {
-            self.magic.places.remove(&gesture.owner);
+            self.magic.places.remove(&key);
             return true;
         }
         let group = &self.groups[&(gesture.desktop, gesture.monitor)];
@@ -287,10 +307,11 @@ impl State {
             .zip(group.layout.cells(gesture.area, GAP))
             .any(|(&id, cell)| {
                 id != gesture.owner
-                    && !visible_bounds(id).is_some_and(|actual| bounds_match(actual, cell))
+                    && !visible_bounds(id)
+                        .is_some_and(|actual| bounds_match(actual, self.magic.target(id, cell)))
             })
         {
-            self.magic.places.remove(&gesture.owner);
+            self.magic.places.remove(&key);
             return true;
         }
         let side_extent = if let Some(side) = gesture.existing {
@@ -309,7 +330,7 @@ impl State {
                 .map(|(owner, place)| (side, owner, place))
         });
         let Some((side, owner_rect, place)) = split else {
-            self.magic.places.remove(&gesture.owner);
+            self.magic.places.remove(&key);
             return true;
         };
         if !bounds_match(owner_rect, after) {
@@ -317,13 +338,12 @@ impl State {
         }
         self.magic.ensure_catalog();
         // Повторный resize снимает гостя с резерва, но не закрывает его окно.
-        self.magic.places.remove(&gesture.owner);
+        self.magic.places.remove(&key);
         match MagicPanel::new(place, &self.magic.personal) {
             Ok(panel) => {
                 self.magic.places.insert(
-                    gesture.owner,
+                    key,
                     Reservation {
-                        owner: gesture.owner,
                         desktop: gesture.desktop,
                         monitor: gesture.monitor,
                         area: gesture.area,
@@ -355,9 +375,6 @@ impl State {
                 self.magic.catalog = None;
             }
         }
-        if self.magic.places.is_empty() {
-            return;
-        }
         if self.paused || self.dragging.is_some() {
             for r in self.magic.places.values() {
                 r.panel.show(false);
@@ -370,9 +387,29 @@ impl State {
             }
             return;
         };
+        let before = self.magic.held_boards();
+        let free = self.magic.sync_empty(desktops, current.desktop);
+        if before != self.magic.held_boards() {
+            self.dirty = true;
+            self.pending = None;
+        }
+        let base: BTreeSet<_> = current
+            .windows
+            .iter()
+            .filter(|w| !self.magic.excludes(w.id))
+            .map(|w| w.id)
+            .collect();
         let mut released = Vec::new();
-        for (&owner, r) in &mut self.magic.places {
+        for (&key, r) in &mut self.magic.places {
             if current.desktop != r.desktop {
+                r.panel.show(false);
+                continue;
+            }
+            if matches!(key, BoardKey::Empty(..))
+                && free
+                    .as_ref()
+                    .is_none_or(|monitors| !monitors.contains(&r.monitor))
+            {
                 r.panel.show(false);
                 continue;
             }
@@ -380,34 +417,32 @@ impl State {
                 .windows
                 .iter()
                 .filter(|w| {
-                    w.monitor == r.monitor
-                        && !self.floating.contains(&w.id)
-                        && Some(w.id) != r.guest
+                    w.monitor == r.monitor && !self.floating.contains(&w.id) && base.contains(&w.id)
                 })
                 .map(|w| w.id)
                 .collect();
-            if !owner.live()
-                || monitor_area(r.monitor) != Some(r.area)
-                || !current
-                    .windows
-                    .iter()
-                    .any(|w| w.id == owner && w.monitor == r.monitor)
-                || self.floating.contains(&owner)
-                || !self
-                    .groups
-                    .get(&(r.desktop, r.monitor))
-                    .is_some_and(|group| {
-                        group.order == r.order
-                            && group
-                                .order
-                                .iter()
-                                .position(|&id| id == owner)
-                                .and_then(|i| group.layout.cells(r.area, GAP).get(i).copied())
-                                == Some(r.slot)
-                    })
-                || !visible_bounds(owner).is_some_and(|actual| bounds_match(actual, r.owner_rect))
+            if monitor_area(r.monitor) != Some(r.area)
+                || key.owner().is_some_and(|owner| {
+                    !owner.live()
+                        || !current
+                            .windows
+                            .iter()
+                            .any(|w| w.id == owner && w.monitor == r.monitor)
+                        || self.floating.contains(&owner)
+                        || !self
+                            .groups
+                            .get(&(r.desktop, r.monitor))
+                            .is_some_and(|group| {
+                                group.order == r.order
+                                    && group.order.iter().position(|&id| id == owner).and_then(
+                                        |i| group.layout.cells(r.area, GAP).get(i).copied(),
+                                    ) == Some(r.slot)
+                            })
+                        || !visible_bounds(owner)
+                            .is_some_and(|actual| bounds_match(actual, r.owner_rect))
+                })
             {
-                released.push(owner);
+                released.push(key);
                 continue;
             }
             if r.guest.is_some_and(|id| {
@@ -490,14 +525,12 @@ impl State {
                 .windows
                 .iter()
                 .filter(|w| {
-                    w.monitor == r.monitor
-                        && !self.floating.contains(&w.id)
-                        && Some(w.id) != r.guest
+                    w.monitor == r.monitor && !self.floating.contains(&w.id) && base.contains(&w.id)
                 })
                 .map(|w| w.id)
                 .collect();
             if r.pending.is_none() && expected != baseline {
-                released.push(owner);
+                released.push(key);
                 continue;
             }
             if let Some(guest) = r.guest {
@@ -533,7 +566,7 @@ impl State {
                             });
                         }
                         _ => {
-                            released.push(owner);
+                            released.push(key);
                             continue;
                         }
                     }
@@ -543,7 +576,7 @@ impl State {
                     .is_none_or(|p| p.at.elapsed().as_secs() >= 2)
                 {
                     // Ни циклов отвергнутого размера, ни удержания вручную перемещённого гостя.
-                    released.push(owner);
+                    released.push(key);
                     eprintln!("Organazio: MagicPlace guest rejected bounds; actual={:?} place={:?}; releasing reservation", visible_bounds(guest), r.place);
                     continue;
                 }
@@ -567,7 +600,7 @@ impl State {
         if msg.message != WM_MAGIC {
             return false;
         }
-        let Some(owner) = self
+        let Some(key) = self
             .magic
             .places
             .iter()
@@ -576,9 +609,12 @@ impl State {
         else {
             return true;
         };
-        let Some(r) = self.magic.places.get(&owner) else {
+        let Some(r) = self.magic.places.get(&key) else {
             return true;
         };
+        if r.panel.is_blank() || !r.panel.visible.get() {
+            return true;
+        }
         let command = msg.wparam;
         eprintln!(
             "Organazio: MagicPlace command={command} alternate={}",
@@ -593,8 +629,12 @@ impl State {
             );
             return true;
         }
+        if command == BLANK || (command == RESTORE && key.owner().is_none()) {
+            self.magic.places.get_mut(&key).unwrap().panel.blank();
+            return true;
+        }
         if command == RESTORE {
-            self.magic.places.remove(&owner);
+            self.magic.places.remove(&key);
             self.dirty = true;
             self.pending = None;
             return true;
@@ -618,7 +658,7 @@ impl State {
                         Err(error) => self
                             .magic
                             .places
-                            .get_mut(&owner)
+                            .get_mut(&key)
                             .unwrap()
                             .panel
                             .status(&error),
@@ -628,7 +668,7 @@ impl State {
                 Err(error) => self
                     .magic
                     .places
-                    .get_mut(&owner)
+                    .get_mut(&key)
                     .unwrap()
                     .panel
                     .status(&error),
@@ -653,7 +693,7 @@ impl State {
                     Err(error) => self
                         .magic
                         .places
-                        .get_mut(&owner)
+                        .get_mut(&key)
                         .unwrap()
                         .panel
                         .status(&error),
@@ -670,15 +710,22 @@ impl State {
         let Some(current) = snapshot(desktops) else {
             return true;
         };
-        let r = self.magic.places.get_mut(&owner).unwrap();
+        if key.owner().is_none()
+            && empty::is_free(desktops, current.desktop, r.monitor, &self.magic) != Some(true)
+        {
+            return true;
+        }
+        let r = self.magic.places.get_mut(&key).unwrap();
         if r.pending.is_some()
             || r.guest.is_some()
             || current.desktop != r.desktop
             || monitor_area(r.monitor) != Some(r.area)
-            || !current
-                .windows
-                .iter()
-                .any(|w| w.id == owner && w.monitor == r.monitor)
+            || key.owner().is_some_and(|owner| {
+                !current
+                    .windows
+                    .iter()
+                    .any(|w| w.id == owner && w.monitor == r.monitor)
+            })
         {
             return true;
         }
@@ -802,6 +849,7 @@ struct PanelData {
     personal_page: usize,
     status: String,
     date: String,
+    blank: bool,
     tiles: Vec<Tile>,
     colors: Palette,
     font: Handle,
@@ -834,6 +882,7 @@ impl MagicPanel {
                 personal_page: 0,
                 status: String::new(),
                 date: String::new(),
+                blank: false,
                 tiles: Vec::new(),
                 colors,
                 font,
@@ -852,7 +901,7 @@ impl MagicPanel {
             CreateWindowExW(
                 0x80 | 0x08000000 | 0x80000,
                 class.as_ptr(),
-                wide("MagicPlace · Organazio PI Edition").as_ptr(),
+                wide("Magic Board · Organazio PI Edition").as_ptr(),
                 0x80000000 | 0x02000000,
                 area.left,
                 area.top,
@@ -891,7 +940,8 @@ impl MagicPanel {
     }
 
     fn show(&self, visible: bool) {
-        if self.visible.replace(visible) == visible {
+        let actual = unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 };
+        if self.visible.replace(visible) == visible && actual == visible {
             return;
         }
         // SAFETY: собственное окно, SW_SHOWNOACTIVATE не крадёт фокус.
@@ -942,6 +992,24 @@ impl MagicPanel {
         }
     }
 
+    fn is_blank(&self) -> bool {
+        self.data.borrow().blank
+    }
+
+    fn blank(&mut self) {
+        {
+            let mut d = self.data.borrow_mut();
+            d.blank = true;
+            d.pressed = None;
+            d.tiles.clear();
+            d.shadow.get_mut().invalidate();
+        }
+        self.data.borrow().shadow.borrow().hide();
+        unsafe {
+            InvalidateRect(self.hwnd, null(), 0);
+        }
+    }
+
     fn tick(&mut self) {
         let now = Instant::now();
         if now < self.next_date_check && !self.data.borrow().date.is_empty() {
@@ -975,7 +1043,9 @@ impl MagicPanel {
 
     fn refresh_shadow(&self) {
         let d = self.data.borrow();
-        d.shadow.borrow_mut().refresh(self.hwnd, d.shadow_enabled);
+        d.shadow
+            .borrow_mut()
+            .refresh(self.hwnd, d.shadow_enabled && !d.blank);
     }
 }
 
@@ -1027,11 +1097,18 @@ impl PanelData {
     fn rebuild(&mut self, rect: Rect) {
         self.shadow.get_mut().invalidate();
         self.tiles.clear();
+        if self.blank {
+            return;
+        }
         let (layout, page, offset) = self.layout(rect);
         self.personal_page = page;
         self.tiles.push(Tile {
             id: RESTORE,
             rect: layout.logo,
+        });
+        self.tiles.push(Tile {
+            id: BLANK,
+            rect: layout.sheet,
         });
         for (index, _) in self
             .personal
@@ -1065,6 +1142,10 @@ impl PanelData {
             let rect = logical(rect, self.dpi);
             SetDCBrushColor(dc, self.colors.transparency_key());
             FillRect(dc, &rect, GetStockObject(18));
+            if self.blank {
+                RestoreDC(dc, saved);
+                return;
+            }
             let (layout, _, _) = self.layout(rect);
             paint_wordmark(dc, layout.logo, 96, self.colors.text);
             for (index, tile) in self.tiles.iter().enumerate() {
@@ -1083,7 +1164,9 @@ impl PanelData {
                     .checked_sub(PERSONAL)
                     .and_then(|i| self.icons.get(i))
                     .is_some_and(|image| image.draw(dc, icon));
-                if !drawn {
+                if tile.id == BLANK {
+                    paint_sheet(dc, tile.rect, self.colors.text);
+                } else if !drawn {
                     paint_text(
                         dc,
                         if tile.id == ADD { "+" } else { "◇" },
@@ -1097,14 +1180,7 @@ impl PanelData {
                     rounded_frame(dc, tile.rect, self.colors.outline(), 4);
                 }
             }
-            paint_text(
-                dc,
-                &self.date,
-                layout.date,
-                self.font,
-                self.colors.secondary(),
-                0x1 | 0x4,
-            );
+            paint_text(dc, &self.date, layout.date, self.font, 0xffffff, 0x1 | 0x4);
             if !self.status.is_empty() {
                 paint_text(
                     dc,
@@ -1122,6 +1198,34 @@ impl PanelData {
             }
             RestoreDC(dc, saved);
         }
+    }
+}
+
+unsafe fn paint_sheet(dc: Handle, rect: Rect, color: u32) {
+    // SAFETY: заимствованный DC, только stock-объекты и собственная область плитки.
+    unsafe {
+        let saved = SaveDC(dc);
+        if saved == 0 {
+            return;
+        }
+        SelectObject(dc, GetStockObject(19));
+        SetDCPenColor(dc, color);
+        let x = rect.left + 6;
+        let y = rect.top + 4;
+        MoveToEx(dc, x, y, null_mut());
+        for (x, y) in [
+            (x + 11, y),
+            (x + 16, y + 5),
+            (x + 16, y + 20),
+            (x, y + 20),
+            (x, y),
+        ] {
+            LineTo(dc, x, y);
+        }
+        MoveToEx(dc, x + 11, y, null_mut());
+        LineTo(dc, x + 11, y + 5);
+        LineTo(dc, x + 16, y + 5);
+        RestoreDC(dc, saved);
     }
 }
 
@@ -1332,6 +1436,7 @@ mod tests {
             personal_page: 0,
             status: String::new(),
             date: "вторник · 08.12.2026".into(),
+            blank: false,
             tiles: Vec::new(),
             colors: Palette::default(),
             font: null_mut(),
@@ -1358,7 +1463,6 @@ mod tests {
         };
         let (owner_rect, place) = geometry::split(slot, Direction::Right, 300, GAP).unwrap();
         Reservation {
-            owner: WindowId { hwnd: 10, pid: 1 },
             desktop: Guid::default(),
             monitor: 1,
             area: slot,
@@ -1383,8 +1487,9 @@ mod tests {
     fn reservation_changes_only_its_owner_and_exact_slot() {
         let mut places = MagicPlaces::default();
         let r = reservation();
-        let (owner, slot, target) = (r.owner, r.slot, r.owner_rect);
-        places.places.insert(owner, r);
+        let owner = WindowId { hwnd: 10, pid: 1 };
+        let (slot, target) = (r.slot, r.owner_rect);
+        places.places.insert(BoardKey::Owner(owner), r);
         assert_eq!(places.target(owner, slot), target);
         assert_eq!(places.target(WindowId { hwnd: 11, pid: 1 }, slot), slot);
         assert_eq!(places.target(WindowId { hwnd: 10, pid: 2 }, slot), slot);
@@ -1407,14 +1512,85 @@ mod tests {
             started: Instant::now(),
             restore_requested: None,
         });
-        places.places.insert(r.owner, r);
+        places
+            .places
+            .insert(BoardKey::Owner(WindowId { hwnd: 10, pid: 1 }), r);
         assert!(places.excludes(new));
         assert!(!places.excludes(old));
         assert!(!places.excludes(WindowId { hwnd: 22, pid: 4 }));
     }
 
     #[test]
-    fn minimal_panel_has_only_logo_add_and_personal_icons() {
+    fn multiple_owners_keep_independent_targets_and_guests() {
+        let a = WindowId { hwnd: 10, pid: 1 };
+        let b = WindowId { hwnd: 11, pid: 1 };
+        let guest_a = WindowId { hwnd: 20, pid: 3 };
+        let guest_b = WindowId { hwnd: 21, pid: 4 };
+        let mut first = reservation();
+        let mut second = reservation();
+        second.slot.left += 1000;
+        second.slot.right += 1000;
+        second.owner_rect.left += 1000;
+        second.owner_rect.right += 1000;
+        first.guest = Some(guest_a);
+        second.guest = Some(guest_b);
+        let (slot_a, target_a) = (first.slot, first.owner_rect);
+        let (slot_b, target_b) = (second.slot, second.owner_rect);
+        let mut places = MagicPlaces::default();
+        places.places.insert(BoardKey::Owner(a), first);
+        places.places.insert(BoardKey::Owner(b), second);
+        assert_eq!(places.places.len(), 2);
+        assert_eq!(places.target(a, slot_a), target_a);
+        assert_eq!(places.target(b, slot_b), target_b);
+        assert!(places.excludes(guest_a) && places.excludes(guest_b));
+        assert!(places.release_window(a.hwnd));
+        assert_eq!(places.target(b, slot_b), target_b);
+        assert!(!places.excludes(guest_a) && places.excludes(guest_b));
+    }
+
+    #[test]
+    fn empty_board_ignores_only_its_own_guest_on_its_own_monitor() {
+        let id = WindowId { hwnd: 20, pid: 3 };
+        let mut r = reservation();
+        r.guest = Some(id);
+        let mut places = MagicPlaces::default();
+        places
+            .places
+            .insert(BoardKey::Owner(WindowId { hwnd: 10, pid: 1 }), r);
+        assert!(!places.empty_owns(Guid::default(), 1, id));
+        let mut r = reservation();
+        r.guest = Some(id);
+        places.places.insert(BoardKey::Empty(Guid::default(), 1), r);
+        assert!(places.empty_owns(Guid::default(), 1, id));
+        assert!(!places.empty_owns(Guid::default(), 2, id));
+        assert!(!places.empty_owns(Guid::default(), 1, WindowId { pid: 4, ..id }));
+    }
+
+    #[test]
+    fn blank_board_keeps_saved_apps_and_has_no_hidden_actions() {
+        let mut d = data();
+        d.personal = (0..3).map(app).collect();
+        d.blank = true;
+        d.rebuild(Rect {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 600,
+        });
+        assert_eq!(d.personal.len(), 3);
+        assert!(d.tiles.is_empty());
+        assert_eq!(d.hit(0), None);
+        d.rebuild(Rect {
+            left: 0,
+            top: 0,
+            right: 600,
+            bottom: 800,
+        });
+        assert!(d.blank && d.tiles.is_empty());
+    }
+
+    #[test]
+    fn minimal_panel_has_only_logo_sheet_add_and_personal_icons() {
         for (w, h) in [(180, 220), (300, 800), (1200, 240)] {
             let mut d = data();
             d.personal = (0..32).map(app).collect();
@@ -1429,7 +1605,7 @@ mod tests {
             assert!(d
                 .tiles
                 .iter()
-                .all(|t| t.id == RESTORE || t.id == ADD || t.id >= PERSONAL));
+                .all(|t| t.id == RESTORE || t.id == ADD || t.id == BLANK || t.id >= PERSONAL));
             for tile in &d.tiles {
                 assert!(tile.rect.left >= 0 && tile.rect.right <= w);
                 assert!(tile.rect.top >= 0 && tile.rect.bottom <= h);
@@ -1524,7 +1700,19 @@ mod tests {
                 let x = (cell.left + 2) * dpi as i32 / 96;
                 let y = (cell.top + 2) * dpi as i32 / 96;
                 assert_ne!(GetPixel(dc, x, y), d.colors.transparency_key());
+                let (layout, _, _) = d.layout(logical(rect, dpi));
+                let white = (layout.date.top..layout.date.bottom)
+                    .flat_map(|y| (layout.date.left..layout.date.right).map(move |x| (x, y)))
+                    .filter(|&(x, y)| {
+                        GetPixel(dc, x * dpi as i32 / 96, y * dpi as i32 / 96) == 0xffffff
+                    })
+                    .count();
+                assert!(white > 5, "date uses white ink, not secondary grey");
                 capture.export(&format!("magic-place-{dpi}.bmp"));
+                d.blank = true;
+                d.paint(dc, rect);
+                assert_eq!(GetPixel(dc, x, y), d.colors.transparency_key());
+                d.blank = false;
             }
             drop(capture);
             ReleaseDC(panel.hwnd, compatible);
@@ -1539,7 +1727,7 @@ mod tests {
     #[ignore = "own off-screen HWND only; synthetic mouse messages, no user input or app launch"]
     fn native_magic_click_delivery_at_multiple_dpi() {
         let foreground = unsafe { GetForegroundWindow() };
-        let panel = MagicPanel::new(
+        let mut panel = MagicPanel::new(
             Rect {
                 left: -25000,
                 top: -25000,
@@ -1569,7 +1757,7 @@ mod tests {
                     bottom: 600,
                 });
             }
-            for id in [RESTORE, ADD, PERSONAL] {
+            for id in [RESTORE, BLANK, ADD, PERSONAL] {
                 let l = {
                     let d = panel.data.borrow();
                     let tile = d.tiles.iter().find(|t| t.id == id).unwrap();
@@ -1596,6 +1784,15 @@ mod tests {
                 }
             }
         }
+        panel.blank();
+        assert!(panel.is_blank());
+        assert!(panel.data.borrow().tiles.is_empty());
+        panel.rebuild();
+        assert!(
+            panel.data.borrow().tiles.is_empty(),
+            "blank survives layout refresh"
+        );
+        assert_eq!(panel.data.borrow().personal.len(), 1);
         assert_eq!(unsafe { GetForegroundWindow() }, foreground);
     }
 
@@ -1684,6 +1881,16 @@ mod tests {
         assert_ne!(unsafe { window_style(hwnd, -20) } & 0x20, 0);
         assert_eq!(unsafe { SendMessageW(hwnd, 0x0084, 0, 0) }, -1);
         assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+        unsafe {
+            ShowWindow(panel.hwnd, 0);
+        }
+        assert_eq!(unsafe { IsWindowVisible(panel.hwnd) }, 0);
+        panel.show(true);
+        assert_ne!(
+            unsafe { IsWindowVisible(panel.hwnd) },
+            0,
+            "shell hiding must not defeat the desired board visibility"
+        );
         panel.show(false);
         assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
         drop(panel);

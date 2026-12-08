@@ -1,4 +1,14 @@
 //! Геометрия MagicPlace, не зависящая от HWND и системных вызовов.
+pub fn overlaps(a: Rect, b: Rect) -> bool {
+    a.left < b.right
+        && a.right > b.left
+        && a.top < b.bottom
+        && a.bottom > b.top
+        && a.left < a.right
+        && a.top < a.bottom
+        && b.left < b.right
+        && b.top < b.bottom
+}
 use super::{Direction, Rect};
 
 const TOLERANCE: i32 = 8;
@@ -148,6 +158,7 @@ pub struct PanelLayout {
     pub grid: Rect,
     pub logo: Rect,
     pub add: Rect,
+    pub sheet: Rect,
     pub date: Rect,
 }
 
@@ -157,9 +168,9 @@ impl PanelLayout {
         let width = width.max(0);
         let height = height.max(0);
         let available = (width - 24 * s).max(0);
-        let capacity = ((available + 4 * s) / (32 * s)).saturating_sub(1).max(0) as usize;
+        let capacity = ((available + 4 * s) / (32 * s)).saturating_sub(2).max(0) as usize;
         let visible = items.min(capacity);
-        let strip_width = ((visible as i32 + 1) * 32 * s - 4 * s).min(width);
+        let strip_width = ((visible as i32 + 2) * 32 * s - 4 * s).min(width);
         let logo_width = available.min(360 * s);
         let logo_height = (logo_width * 7 / super::brand::WORDMARK_COLUMNS + 2 * s)
             .min(44 * s)
@@ -181,7 +192,8 @@ impl PanelLayout {
             columns: visible.max(1),
             rows: usize::from(visible != 0 && strip.height() >= 28 * s),
             grid: Rect {
-                right: (strip.right - 32 * s).max(strip.left),
+                left: (strip.left + 32 * s).min(strip.right),
+                right: (strip.right - 32 * s).max((strip.left + 32 * s).min(strip.right)),
                 ..strip
             },
             logo,
@@ -190,6 +202,10 @@ impl PanelLayout {
                 top: strip.top,
                 right: strip.right,
                 bottom: strip.bottom,
+            },
+            sheet: Rect {
+                right: (strip.left + 28 * s).min(strip.right),
+                ..strip
             },
             date: Rect {
                 left: (12 * s).min(width / 2),
@@ -264,6 +280,36 @@ pub fn launched_window<W: Copy + Eq>(pid: u32, before: &[W], windows: &[(W, u32)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn window_occupancy_covers_every_intersected_monitor_but_not_touching_edges() {
+        let left = Rect {
+            left: -1000,
+            top: 0,
+            right: 0,
+            bottom: 800,
+        };
+        let right = Rect {
+            left: 0,
+            top: 0,
+            right: 1000,
+            bottom: 800,
+        };
+        let spanning = Rect {
+            left: -100,
+            top: 100,
+            right: 100,
+            bottom: 500,
+        };
+        assert!(overlaps(left, spanning) && overlaps(right, spanning));
+        assert!(!overlaps(left, right));
+        assert!(!overlaps(
+            left,
+            Rect {
+                right: left.left,
+                ..left
+            }
+        ));
+    }
     fn rect(l: i32, t: i32, r: i32, b: i32) -> Rect {
         Rect {
             left: l,
@@ -390,14 +436,10 @@ mod tests {
                     assert_eq!(layout.add.top - layout.logo.bottom, 8 * s);
                     assert_eq!(layout.date.top - layout.add.bottom, 8 * s);
                     let count = layout.capacity();
-                    let strip_left = if count == 0 {
-                        layout.add.left
-                    } else {
-                        layout.grid.left
-                    };
+                    let strip_left = layout.sheet.left;
                     assert_eq!(
                         layout.add.right - strip_left,
-                        count as i32 * 32 * s + 28 * s
+                        count as i32 * 32 * s + 60 * s
                     );
                     for r in [layout.logo, layout.add, layout.date] {
                         assert!(r.left >= 0 && r.right <= w * s);
@@ -407,6 +449,7 @@ mod tests {
                         let cell = layout.cell(i);
                         assert_eq!((cell.width(), cell.height()), (28 * s, 28 * s));
                         assert!(cell.right <= layout.add.left - 4 * s);
+                        assert!(cell.left >= layout.sheet.right + 4 * s);
                     }
                 }
             }

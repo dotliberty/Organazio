@@ -1492,16 +1492,24 @@ fn native_panel_palettes() {
                 .flat_map(|y| (0..rect.right).map(move |x| GetPixel(dc, x, y)))
                 .collect();
             paint_wordmark(dc, rect, dpi as u32, 0xdddddd);
+            let loop_ink = (badge.top..badge.bottom)
+                .flat_map(|y| (badge.left + badge.width() / 2..badge.right).map(move |x| (x, y)))
+                .filter(|&(x, y)| GetPixel(dc, x, y) == 0xffffff)
+                .count();
+            assert!(
+                loop_ink > 2,
+                "new PI drawing includes the right-hand loop from the owner's sketch"
+            );
             for x in [60, 65, 70, 75, 80] {
                 for y in [35, 45, 55, 65, 75] {
-                    assert_eq!(
-                        GetPixel(
-                            dc,
-                            badge.left + badge.width() * x / 100,
-                            badge.top + badge.height() * y / 100
-                        ),
-                        crate::theme::rgb(0, 76, 255),
-                        "badge interior is solid blue, not transparent line art"
+                    let color = GetPixel(
+                        dc,
+                        badge.left + badge.width() * x / 100,
+                        badge.top + badge.height() * y / 100,
+                    );
+                    assert!(
+                        color == crate::theme::rgb(0, 76, 255) || color == 0xffffff,
+                        "badge interior is filled blue or white ink, never a transparent hole"
                     );
                 }
             }

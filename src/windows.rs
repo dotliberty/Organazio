@@ -337,10 +337,15 @@ impl DesktopManager {
     fn current(&self) -> Option<Guid> {
         // SAFETY: retrieving an HWND does not transfer ownership.
         let hwnd = unsafe { GetForegroundWindow() };
-        if hwnd.is_null() || self.contains(hwnd) != Some(true) {
-            return None;
-        }
-        self.desktop(hwnd)
+        let foreground = if !hwnd.is_null()
+            && desktop::shell_surface(hwnd) != Some(true)
+            && self.contains(hwnd) == Some(true)
+        {
+            self.desktop(hwnd)
+        } else {
+            None
+        };
+        foreground.or_else(desktop::current_hint)
     }
 
     fn desktop(&self, hwnd: Hwnd) -> Option<Guid> {
@@ -2046,9 +2051,52 @@ unsafe fn paint_pi_sign(dc: Handle, rect: Rect) {
             (
                 crate::theme::rgb(255, 255, 255),
                 &[
-                    &[(22, 50), (20, 21), (36, 20), (55, 12)][..],
-                    &[(34, 24), (34, 46), (26, 65), (25, 79)][..],
-                    &[(46, 23), (44, 46), (37, 65), (43, 61)][..],
+                    &[
+                        (7, 30),
+                        (10, 22),
+                        (25, 16),
+                        (32, 12),
+                        (37, 10),
+                        (40, 8),
+                        (43, 6),
+                    ][..],
+                    &[(14, 27), (14, 44), (10, 64), (12, 79)][..],
+                    &[
+                        (27, 22),
+                        (26, 45),
+                        (27, 60),
+                        (33, 65),
+                        (37, 67),
+                        (42, 67),
+                        (45, 61),
+                    ][..],
+                    &[
+                        (49, 71),
+                        (54, 64),
+                        (66, 43),
+                        (64, 41),
+                        (60, 39),
+                        (53, 59),
+                        (53, 66),
+                        (52, 82),
+                        (66, 64),
+                        (72, 57),
+                        (77, 48),
+                        (77, 25),
+                        (77, 12),
+                        (79, 24),
+                        (81, 50),
+                        (77, 75),
+                        (75, 73),
+                        (72, 74),
+                        (72, 70),
+                        (70, 58),
+                        (75, 46),
+                        (79, 42),
+                        (83, 38),
+                        (85, 34),
+                        (86, 31),
+                    ][..],
                 ][..],
             ),
         ] {
@@ -3787,6 +3835,8 @@ pub fn run() -> Result<(), String> {
 
 #[path = "windows/access.rs"]
 mod access;
+#[path = "windows/desktop.rs"]
+mod desktop;
 #[path = "windows/distribution.rs"]
 mod distribution;
 #[path = "windows/layers.rs"]
