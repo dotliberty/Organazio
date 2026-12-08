@@ -1936,8 +1936,11 @@ unsafe fn draw_wordmark(item: &DrawItem, theme: &PanelTheme) {
 unsafe fn paint_wordmark(dc: Handle, rect: Rect, dpi: u32, color: u32) {
     // SAFETY: заимствованный DC, тот же bitmap-wordmark для всех собственных панелей.
     unsafe {
-        let sign = paint_bitmap_word(dc, rect, dpi, color, &WORDMARK, 4, 8);
-        paint_pi_sign(dc, crate::model::brand::pi_overlay(sign));
+        let metrics = paint_bitmap_word(dc, rect, dpi, color, &WORDMARK, 4);
+        paint_pi_sign(
+            dc,
+            crate::model::brand::pi_overlay(metrics, crate::model::brand::WORDMARK_COLUMNS),
+        );
     }
 }
 
@@ -1948,14 +1951,13 @@ unsafe fn paint_bitmap_word(
     color: u32,
     glyphs: &[[u8; 7]],
     glyph_width: i32,
-    trailing_columns: i32,
-) -> Rect {
+) -> crate::model::brand::BitmapMetrics {
     // SAFETY: bitmap-массивы содержат 4/5-колоночные glyph, DC заимствован.
     unsafe {
         let advance = glyph_width + 1;
-        let columns = (glyphs.len() as i32 * advance - 1 + trailing_columns).max(1);
-        let crate::model::brand::BitmapMetrics { left, top, cx, cy } =
-            crate::model::brand::bitmap_metrics(rect, dpi, columns);
+        let columns = (glyphs.len() as i32 * advance - 1).max(1);
+        let metrics = crate::model::brand::bitmap_metrics(rect, dpi, columns);
+        let crate::model::brand::BitmapMetrics { left, top, cx, cy } = metrics;
         SetDCBrushColor(dc, color);
         for (index, glyph) in glyphs.iter().enumerate() {
             for (row, bits) in glyph.iter().enumerate() {
@@ -1975,12 +1977,7 @@ unsafe fn paint_bitmap_word(
                 }
             }
         }
-        Rect {
-            left: left + (glyphs.len() as i32 * advance).min(columns) * cx,
-            top,
-            right: left + columns * cx,
-            bottom: top + 7 * cy,
-        }
+        metrics
     }
 }
 
@@ -2006,7 +2003,6 @@ unsafe fn draw_keys_title(item: &DrawItem, theme: &PanelTheme) {
             theme.colors.get().text,
             glyphs,
             5,
-            0,
         );
         RestoreDC(item.dc, saved);
     }
@@ -2017,6 +2013,10 @@ unsafe fn paint_pi_sign(dc: Handle, rect: Rect) {
     extern "system" {
         fn CreatePen(style: i32, width: i32, color: u32) -> Handle;
         fn PolyBezier(dc: Handle, points: *const Point, count: u32) -> i32;
+        fn BeginPath(dc: Handle) -> i32;
+        fn EndPath(dc: Handle) -> i32;
+        fn CloseFigure(dc: Handle) -> i32;
+        fn StrokeAndFillPath(dc: Handle) -> i32;
     }
     // SAFETY: собственные перья освобождаются после восстановления прежнего объекта DC.
     unsafe {
@@ -2027,42 +2027,21 @@ unsafe fn paint_pi_sign(dc: Handle, rect: Rect) {
         for (color, paths) in [
             (
                 crate::theme::rgb(0, 76, 255),
-                &[
-                    &[
-                        (7, 94),
-                        (9, 64),
-                        (9, 28),
-                        (16, 12),
-                        (30, 3),
-                        (66, 4),
-                        (89, 15),
-                        (99, 32),
-                        (94, 66),
-                        (93, 88),
-                        (69, 98),
-                        (29, 92),
-                        (7, 94),
-                    ][..],
-                    &[
-                        (7, 94),
-                        (29, 72),
-                        (48, 24),
-                        (62, 17),
-                        (76, 7),
-                        (54, 65),
-                        (45, 83),
-                    ][..],
-                    &[
-                        (45, 83),
-                        (63, 65),
-                        (85, 14),
-                        (87, 26),
-                        (90, 44),
-                        (72, 76),
-                        (71, 87),
-                    ][..],
-                    &[(71, 87), (80, 88), (85, 66), (88, 56)][..],
-                ][..],
+                &[&[
+                    (7, 94),
+                    (9, 64),
+                    (9, 28),
+                    (16, 12),
+                    (30, 3),
+                    (66, 4),
+                    (89, 15),
+                    (99, 32),
+                    (94, 66),
+                    (93, 88),
+                    (69, 98),
+                    (29, 92),
+                    (7, 94),
+                ][..]][..],
             ),
             (
                 crate::theme::rgb(255, 255, 255),
@@ -2090,7 +2069,20 @@ unsafe fn paint_pi_sign(dc: Handle, rect: Rect) {
                         y: rect.top + y * rect.height() / 100,
                     })
                     .collect();
-                PolyBezier(dc, points.as_ptr(), points.len() as u32);
+                if color == crate::theme::rgb(0, 76, 255) {
+                    let old_brush = SelectObject(dc, GetStockObject(18));
+                    SetDCBrushColor(dc, color);
+                    if BeginPath(dc) != 0 {
+                        PolyBezier(dc, points.as_ptr(), points.len() as u32);
+                        CloseFigure(dc);
+                        if EndPath(dc) != 0 {
+                            StrokeAndFillPath(dc);
+                        }
+                    }
+                    SelectObject(dc, old_brush);
+                } else {
+                    PolyBezier(dc, points.as_ptr(), points.len() as u32);
+                }
             }
             SelectObject(dc, old);
             DeleteObject(pen);

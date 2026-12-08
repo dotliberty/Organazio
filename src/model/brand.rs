@@ -1,6 +1,8 @@
 //! Метрики bitmap-слов и накладного знака без Win32 и изменения компоновки.
 use super::Rect;
 
+pub const WORDMARK_COLUMNS: i32 = 44;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BitmapMetrics {
     pub left: i32,
@@ -25,13 +27,11 @@ pub fn bitmap_metrics(rect: Rect, dpi: u32, columns: i32) -> BitmapMetrics {
     }
 }
 
-/// Вход — прежняя декоративная область справа от букв. Метрики слова не меняются.
-pub fn pi_overlay(reserved: Rect) -> Rect {
-    let cx = (reserved.width() / 7).max(1);
-    let cy = (reserved.height() / 7).max(1);
-    let unit = cx.min(cy);
-    let right_o = reserved.left - cx;
-    let bottom_o = reserved.top + 6 * cy;
+/// Накладка вычисляется после измерения только букв и не влияет на метрики слова.
+pub fn pi_overlay(metrics: BitmapMetrics, columns: i32) -> Rect {
+    let unit = metrics.cx.min(metrics.cy);
+    let right_o = metrics.left + columns * metrics.cx;
+    let bottom_o = metrics.top + 6 * metrics.cy;
     Rect {
         left: right_o - 3 * unit,
         top: bottom_o - 3 * unit,
@@ -45,7 +45,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn existing_wordmark_coordinates_are_preserved() {
+    fn wordmark_uses_only_its_own_width_without_badge_reserve() {
         assert_eq!(
             bitmap_metrics(
                 Rect {
@@ -55,12 +55,12 @@ mod tests {
                     bottom: 92
                 },
                 96,
-                52
+                WORDMARK_COLUMNS
             ),
             BitmapMetrics {
-                left: 34,
+                left: 36,
                 top: 35,
-                cx: 6,
+                cx: 7,
                 cy: 6
             }
         );
@@ -76,21 +76,16 @@ mod tests {
                     right: 10 + w,
                     bottom: 20 + h,
                 };
-                let before = bitmap_metrics(rect, dpi, 52);
-                let reserved = Rect {
-                    left: before.left + 45 * before.cx,
-                    right: before.left + 52 * before.cx,
-                    top: before.top,
-                    bottom: before.top + 7 * before.cy,
-                };
-                let badge = pi_overlay(reserved);
-                let right_o = before.left + 44 * before.cx;
+                let before = bitmap_metrics(rect, dpi, WORDMARK_COLUMNS);
+                let badge = pi_overlay(before, WORDMARK_COLUMNS);
+                let right_o = before.left + WORDMARK_COLUMNS * before.cx;
                 let bottom_o = before.top + 6 * before.cy;
                 assert!(badge.left < right_o && badge.right > right_o);
                 assert!(badge.top < bottom_o && badge.bottom > bottom_o);
                 assert_eq!(badge.width(), badge.height());
-                assert!(badge.bottom <= reserved.bottom);
-                assert_eq!(before, bitmap_metrics(rect, dpi, 52));
+                assert!(badge.bottom <= before.top + 7 * before.cy);
+                assert!(((before.left + right_o) - (rect.left + rect.right)).abs() <= 1);
+                assert_eq!(before, bitmap_metrics(rect, dpi, WORDMARK_COLUMNS));
             }
         }
     }

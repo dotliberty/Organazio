@@ -161,7 +161,7 @@ impl PanelLayout {
         let visible = items.min(capacity);
         let strip_width = ((visible as i32 + 1) * 32 * s - 4 * s).min(width);
         let logo_width = available.min(360 * s);
-        let logo_height = (logo_width * 7 / 52 + 2 * s)
+        let logo_height = (logo_width * 7 / super::brand::WORDMARK_COLUMNS + 2 * s)
             .min(44 * s)
             .min((height - 64 * s).max(0));
         let top = ((height - logo_height - 64 * s) / 2).max(0);

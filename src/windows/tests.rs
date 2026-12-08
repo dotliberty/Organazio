@@ -1474,12 +1474,37 @@ fn native_panel_palettes() {
             };
             SetDCBrushColor(dc, crate::theme::rgb(1, 2, 3));
             FillRect(dc, &rect, GetStockObject(18));
-            let reserved = paint_bitmap_word(dc, rect, dpi as u32, 0xdddddd, &WORDMARK, 4, 8);
-            let badge = crate::model::brand::pi_overlay(reserved);
+            assert_eq!(
+                WORDMARK.len() as i32 * 5 - 1,
+                crate::model::brand::WORDMARK_COLUMNS
+            );
+            let metrics = paint_bitmap_word(dc, rect, dpi as u32, 0xdddddd, &WORDMARK, 4);
+            let badge =
+                crate::model::brand::pi_overlay(metrics, crate::model::brand::WORDMARK_COLUMNS);
+            assert!(
+                (metrics.left * 2 + crate::model::brand::WORDMARK_COLUMNS * metrics.cx
+                    - (rect.left + rect.right))
+                    .abs()
+                    <= 1,
+                "word is centered by its own width; PI has no reserved columns"
+            );
             let original: Vec<_> = (0..rect.bottom)
                 .flat_map(|y| (0..rect.right).map(move |x| GetPixel(dc, x, y)))
                 .collect();
             paint_wordmark(dc, rect, dpi as u32, 0xdddddd);
+            for x in [60, 65, 70, 75, 80] {
+                for y in [35, 45, 55, 65, 75] {
+                    assert_eq!(
+                        GetPixel(
+                            dc,
+                            badge.left + badge.width() * x / 100,
+                            badge.top + badge.height() * y / 100
+                        ),
+                        crate::theme::rgb(0, 76, 255),
+                        "badge interior is solid blue, not transparent line art"
+                    );
+                }
+            }
             for y in 0..rect.bottom {
                 for x in 0..rect.right {
                     if x < badge.left || x >= badge.right || y < badge.top || y >= badge.bottom {
