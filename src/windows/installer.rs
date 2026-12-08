@@ -134,6 +134,7 @@ fn browse_folder(owner: Hwnd) -> Option<String> {
 }
 
 const SETUP_BASE: (i32, i32) = (1000, 632);
+const WM_SETUP_SHADOW: u32 = 0x8006;
 const SETUP_FIRST: usize = 500;
 const MASCOT: usize = 0;
 const WORDMARK: usize = 1;
@@ -392,6 +393,14 @@ unsafe extern "system" fn setup_proc(hwnd: Hwnd, message: u32, w: usize, l: isiz
         if pointer.is_null() {
             return DefWindowProcW(hwnd, message, w, l);
         }
+        if message == WM_SETUP_SHADOW {
+            let theme = Rc::clone(&(*pointer).theme);
+            let mut shadow = theme.shadow.borrow_mut();
+            if shadow.prepare(hwnd, !theme.system_colors.get()) {
+                shadow.follow(hwnd);
+            }
+            return 0;
+        }
         let state = &mut *pointer;
         if matches!(message, 0x0047 | 0x0018 | 0x0002) {
             if let Ok(shadow) = state.theme.shadow.try_borrow_mut() {
@@ -416,6 +425,7 @@ unsafe extern "system" fn setup_proc(hwnd: Hwnd, message: u32, w: usize, l: isiz
                     for &control in &state.controls {
                         InvalidateRect(control, null(), 1);
                     }
+                    PostMessageW(hwnd, WM_SETUP_SHADOW, 0, 0);
                 }
                 0
             }
@@ -545,6 +555,7 @@ unsafe extern "system" fn setup_proc(hwnd: Hwnd, message: u32, w: usize, l: isiz
                                 EnableWindow(control, 0);
                             }
                             InvalidateRect(state.controls[STATUS], null(), 1);
+                            PostMessageW(hwnd, WM_SETUP_SHADOW, 0, 0);
                         }
                         Err(e) => {
                             distribution_message(&e.to_string(), false);
@@ -554,11 +565,7 @@ unsafe extern "system" fn setup_proc(hwnd: Hwnd, message: u32, w: usize, l: isiz
                 0
             }
             WM_TIMER => {
-                state
-                    .theme
-                    .shadow
-                    .borrow_mut()
-                    .refresh(hwnd, !state.theme.system_colors.get());
+                PostMessageW(hwnd, WM_SETUP_SHADOW, 0, 0);
                 let result = state.result.as_ref().and_then(|r| match r.try_recv() {
                     Ok(result) => Some(result),
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -795,7 +802,13 @@ pub fn setup_ui(preview: bool) -> Result<(), String> {
             return Err(last_error("setup placement"));
         }
         SetTimer(hwnd, 1, 100, null());
+        let theme = Rc::clone(&state.theme);
+        theme
+            .shadow
+            .borrow_mut()
+            .prepare(hwnd, !theme.system_colors.get());
         ShowWindow(hwnd, 5);
+        theme.shadow.borrow().follow(hwnd);
         SetForegroundWindow(hwnd);
         let mut msg: Msg = std::mem::zeroed();
         loop {
@@ -977,6 +990,72 @@ mod tests {
                 assert_ne!(checked, GetPixel(dc, 10, 10));
                 for index in [BROWSE, STARTUP, LAUNCH, CANCEL, INSTALL] {
                     assert!(!setup_label(index, &state).is_empty());
+                }
+                if appearance != Theme::System {
+                    let foreground = GetForegroundWindow();
+                    let class = wide("Organazio.Setup.Shadow.Test");
+                    let instance = register_ui_class(&class, setup_proc).unwrap();
+                    let root = CreateWindowExW(
+                        0x80000 | 0x80 | 0x08000000,
+                        class.as_ptr(),
+                        wide("").as_ptr(),
+                        0x80000000,
+                        -25000,
+                        -25000,
+                        SETUP_BASE.0,
+                        SETUP_BASE.1,
+                        null_mut(),
+                        null_mut(),
+                        instance,
+                        null_mut(),
+                    );
+                    assert!(!root.is_null());
+                    state.hwnd = root;
+                    SetWindowLongPtrW(root, -21, (&mut state as *mut SetupWindow) as isize);
+                    SetLayeredWindowAttributes(root, palette.transparency_key(), 255, 1);
+                    for index in 0..CONTROL_COUNT {
+                        let r = setup_rect(&state, index);
+                        let edit = index == PATH_EDIT;
+                        let child = CreateWindowExW(
+                            0,
+                            wide(if edit { "EDIT" } else { "STATIC" }).as_ptr(),
+                            wide(&setup_label(index, &state)).as_ptr(),
+                            0x40000000 | 0x10000000 | if edit { 0x80 } else { 0x0d },
+                            r.left,
+                            r.top,
+                            r.width(),
+                            r.height(),
+                            root,
+                            (SETUP_FIRST + index) as Handle,
+                            instance,
+                            null_mut(),
+                        );
+                        assert!(!child.is_null());
+                        SendMessageW(child, 0x30, state.fonts[0] as usize, 0);
+                        state.controls.push(child);
+                    }
+                    let theme = Rc::clone(&state.theme);
+                    let started = Instant::now();
+                    SendMessageW(root, WM_SETUP_SHADOW, 0, 0);
+                    let cold = started.elapsed();
+                    let shadow_hwnd = theme.shadow.borrow().ready_for_test();
+                    let work = theme.shadow.borrow().work_for_test();
+                    let started = Instant::now();
+                    SendMessageW(root, WM_SETUP_SHADOW, 0, 0);
+                    assert_eq!(theme.shadow.borrow().work_for_test(), work);
+                    eprintln!(
+                        "shadow setup {appearance:?} cold_us={} cached_us={}",
+                        cold.as_micros(),
+                        started.elapsed().as_micros()
+                    );
+                    assert_eq!(IsWindowVisible(root), 0);
+                    assert_eq!(IsWindowVisible(shadow_hwnd), 0);
+                    assert_eq!(GetForegroundWindow(), foreground);
+                    *theme.shadow.borrow_mut() = shadow::NativeShadow::default();
+                    SetWindowLongPtrW(root, -21, 0);
+                    DestroyWindow(root);
+                    state.controls.clear();
+                    state.hwnd = null_mut();
                 }
                 SelectObject(dc, previous);
                 DeleteObject(bitmap);

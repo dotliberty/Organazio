@@ -2707,6 +2707,7 @@ unsafe extern "system" fn startup_procedure(
                 (client.height() - 2 * margin).max(1),
                 1,
             );
+            PostMessageW(hwnd, WM_APPEARANCE, 0, 0);
             return 0;
         }
         DefWindowProcW(hwnd, message, wparam, lparam)
@@ -2800,7 +2801,13 @@ impl StartupWindow {
                 return Err(last_error("could not create the startup wordmark"));
             }
             if show {
+                window
+                    .theme
+                    .shadow
+                    .borrow_mut()
+                    .prepare(window.hwnd, !window.theme.system_colors.get());
                 ShowWindow(window.hwnd, 8);
+                window.theme.shadow.borrow().follow(window.hwnd);
             }
         }
         Ok(window)
@@ -2822,6 +2829,10 @@ impl StartupWindow {
                 InvalidateRect(self.hwnd, null(), 1);
                 InvalidateRect(self.wordmark, null(), 1);
             }
+        }
+        let mut shadow = self.theme.shadow.borrow_mut();
+        if shadow.prepare(self.hwnd, !self.theme.system_colors.get()) {
+            shadow.follow(self.hwnd);
         }
         Ok(())
     }
@@ -2861,6 +2872,15 @@ impl Drop for StartupWindow {
 }
 
 impl PanelWindow {
+    fn prepare_shadow(&self) {
+        if let Some(theme) = &self.theme {
+            let mut shadow = theme.shadow.borrow_mut();
+            if shadow.prepare(self.hwnd, !theme.system_colors.get()) {
+                shadow.follow(self.hwnd);
+            }
+        }
+    }
+
     fn refresh_shadow(&self) {
         if let Some(theme) = &self.theme {
             theme
@@ -2978,6 +2998,7 @@ impl PanelWindow {
                 InvalidateRect(child, null(), 1);
             }
         }
+        self.prepare_shadow();
         Ok(())
     }
 
@@ -3050,6 +3071,9 @@ impl PanelWindow {
     fn update_paused(&self, paused: bool) {
         if self.hwnd.is_null() {
             return;
+        }
+        if let Some(theme) = &self.theme {
+            theme.shadow.borrow_mut().invalidate();
         }
         // SAFETY: labels are copied by our live native buttons.
         unsafe {
@@ -3298,6 +3322,7 @@ impl PanelWindow {
             }
             SetFocus(self.buttons[0]);
         }
+        self.refresh_shadow();
         Ok(())
     }
 
@@ -3499,6 +3524,7 @@ fn dispatch_action(
         _ => {
             state.command(action, desktops);
             panel.update_paused(state.paused);
+            panel.prepare_shadow();
         }
     }
     Ok(false)

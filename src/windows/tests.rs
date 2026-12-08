@@ -1527,6 +1527,12 @@ fn native_panel_palettes() {
             let startup = StartupWindow::create(false).unwrap();
             let colors = Palette::for_theme(mode, Palette::default());
             startup.apply_theme(mode, colors).unwrap();
+            let prepared = startup.theme.shadow.borrow().ready_for_test();
+            assert_eq!(
+                IsWindowVisible(prepared),
+                0,
+                "startup shadow is ready while root is still hidden"
+            );
             SendMessageW(startup.hwnd, 0x0317, dc as usize, 0x001e);
             assert_eq!(GetPixel(dc, 6, 6), colors.transparency_key());
             let ink = (0..112)
@@ -1661,6 +1667,20 @@ fn native_panel_palettes() {
                     },
                 );
                 panel.apply_theme(mode, colors).unwrap();
+                if mode != Theme::System {
+                    let prepared = panel
+                        .theme
+                        .as_ref()
+                        .unwrap()
+                        .shadow
+                        .borrow()
+                        .ready_for_test();
+                    assert_eq!(
+                        IsWindowVisible(prepared),
+                        0,
+                        "page shadow is ready before first show"
+                    );
+                }
                 let transparent = page == Page::Home;
                 assert_eq!(window_style(panel.hwnd, -20) & 0x80000 != 0, transparent);
                 assert_eq!(window_style(panel.hwnd, -16) & 0x00800000 == 0, transparent);

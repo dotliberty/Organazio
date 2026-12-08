@@ -944,6 +944,9 @@ impl MagicPanel {
         if self.visible.replace(visible) == visible && actual == visible {
             return;
         }
+        if visible {
+            refresh_panel_shadow(self.hwnd, &self.data);
+        }
         // SAFETY: собственное окно, SW_SHOWNOACTIVATE не крадёт фокус.
         unsafe {
             ShowWindow(self.hwnd, if visible { 4 } else { 0 });
@@ -966,6 +969,7 @@ impl MagicPanel {
         unsafe {
             InvalidateRect(self.hwnd, null(), 0);
         }
+        self.refresh_shadow();
     }
 
     fn set_personal(&mut self, personal: &[App]) {
@@ -990,6 +994,7 @@ impl MagicPanel {
         unsafe {
             InvalidateRect(self.hwnd, null(), 0);
         }
+        self.refresh_shadow();
     }
 
     fn is_blank(&self) -> bool {
@@ -1038,14 +1043,12 @@ impl MagicPanel {
             unsafe {
                 InvalidateRect(self.hwnd, null(), 0);
             }
+            self.refresh_shadow();
         }
     }
 
     fn refresh_shadow(&self) {
-        let d = self.data.borrow();
-        d.shadow
-            .borrow_mut()
-            .refresh(self.hwnd, d.shadow_enabled && !d.blank);
+        refresh_visible_panel_shadow(self.hwnd, &self.data);
     }
 }
 
@@ -1069,6 +1072,34 @@ impl Drop for MagicPanel {
 }
 
 impl PanelData {
+    fn shadow_region(&self, client: Rect) -> Rect {
+        let (layout, _, _) = self.layout(logical(client, self.dpi));
+        let mut region = Rect {
+            left: layout
+                .logo
+                .left
+                .min(layout.sheet.left)
+                .min(layout.date.left),
+            top: layout.logo.top,
+            right: layout
+                .logo
+                .right
+                .max(layout.add.right)
+                .max(layout.date.right),
+            bottom: layout.date.bottom,
+        };
+        if !self.status.is_empty() {
+            region.bottom += 40;
+        }
+        let scale = |v: i32| (i64::from(v) * i64::from(self.dpi) / 96) as i32;
+        Rect {
+            left: (scale(region.left) - 2).clamp(0, client.right),
+            top: (scale(region.top) - 2).clamp(0, client.bottom),
+            right: (scale(region.right) + 2).clamp(0, client.right),
+            bottom: (scale(region.bottom) + 2).clamp(0, client.bottom),
+        }
+    }
+
     fn layout(&self, rect: Rect) -> (geometry::PanelLayout, usize, usize) {
         let capacity =
             geometry::PanelLayout::new(rect.width(), rect.height(), 1, self.personal.len())
@@ -1201,6 +1232,32 @@ impl PanelData {
     }
 }
 
+fn refresh_visible_panel_shadow(hwnd: Hwnd, data: &RefCell<PanelData>) {
+    if unsafe { IsWindowVisible(hwnd) } != 0 {
+        refresh_panel_shadow(hwnd, data);
+    }
+}
+
+fn refresh_panel_shadow(hwnd: Hwnd, data: &RefCell<PanelData>) {
+    let Ok(d) = data.try_borrow() else {
+        return;
+    };
+    let Ok(mut shadow) = d.shadow.try_borrow_mut() else {
+        return;
+    };
+    let mut client = Rect::default();
+    unsafe {
+        GetClientRect(hwnd, &mut client);
+    }
+    if shadow.prepare_region(
+        hwnd,
+        d.shadow_enabled && !d.blank,
+        Some(d.shadow_region(client)),
+    ) {
+        shadow.follow(hwnd);
+    }
+}
+
 unsafe fn paint_sheet(dc: Handle, rect: Rect, color: u32) {
     // SAFETY: заимствованный DC, только stock-объекты и собственная область плитки.
     unsafe {
@@ -1285,7 +1342,9 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, message: u32, w: usize, l: isize
                     d.colors = colors;
                     d.shadow_enabled = appearance != Theme::System;
                     d.shadow.get_mut().invalidate();
-                    d.date.clear();
+                    let mut time = LocalTime::default();
+                    GetLocalTime(&mut time);
+                    d.date = date_label(&time, Language::from_langid(GetUserDefaultUILanguage()));
                     Some(d.colors.transparency_key())
                 } else {
                     None
@@ -1294,6 +1353,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, message: u32, w: usize, l: isize
                     SetLayeredWindowAttributes(hwnd, key, 255, 1);
                 }
                 InvalidateRect(hwnd, null(), 0);
+                refresh_visible_panel_shadow(hwnd, &*pointer);
                 0
             }
             0x0201 | 0x0204 => {
@@ -1311,6 +1371,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, message: u32, w: usize, l: isize
                     SetCapture(hwnd);
                 }
                 InvalidateRect(hwnd, null(), 0);
+                refresh_visible_panel_shadow(hwnd, &*pointer);
                 0
             }
             0x0202 | 0x0205 => {
@@ -1353,6 +1414,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, message: u32, w: usize, l: isize
                     d.rebuild(logical(rect, dpi));
                 }
                 InvalidateRect(hwnd, null(), 0);
+                refresh_visible_panel_shadow(hwnd, &*pointer);
                 0
             }
             0x020a => {
@@ -1369,6 +1431,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, message: u32, w: usize, l: isize
                     d.rebuild(rect);
                 }
                 InvalidateRect(hwnd, null(), 0);
+                refresh_visible_panel_shadow(hwnd, &*pointer);
                 0
             }
             0x0100 => {
@@ -1388,6 +1451,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, message: u32, w: usize, l: isize
                     d.shadow.get_mut().invalidate();
                 }
                 InvalidateRect(hwnd, null(), 0);
+                refresh_visible_panel_shadow(hwnd, &*pointer);
                 0
             }
             _ => DefWindowProcW(hwnd, message, w, l),
@@ -1860,23 +1924,37 @@ mod tests {
     #[ignore = "only own off-screen UI and alpha shadow; no desktop capture, user input or activation"]
     fn native_magic_shadow_uses_printed_shape_and_never_intercepts_clicks() {
         let foreground = unsafe { GetForegroundWindow() };
+        let started = Instant::now();
         let panel = MagicPanel::new(
             Rect {
                 left: -25000,
                 top: -25000,
-                right: -24600,
-                bottom: -24400,
+                right: -21160,
+                bottom: -22840,
             },
             &[],
         )
         .unwrap();
+        let cold = started.elapsed();
         panel.data.borrow_mut().shadow_enabled = true;
         panel.refresh_shadow();
-        let hwnd = {
+        let (hwnd, work) = {
             let d = panel.data.borrow();
-            let hwnd = d.shadow.borrow_mut().finish_pending_for_test(panel.hwnd);
-            hwnd
+            let shadow = d.shadow.borrow();
+            (shadow.ready_for_test(), shadow.work_for_test())
         };
+        let started = Instant::now();
+        panel.refresh_shadow();
+        assert_eq!(
+            panel.data.borrow().shadow.borrow().work_for_test(),
+            work,
+            "cached show has no capture or build"
+        );
+        eprintln!(
+            "shadow MagicBoard 3840x2160 cold_create_us={} cached_us={}",
+            cold.as_micros(),
+            started.elapsed().as_micros()
+        );
         assert_ne!(unsafe { IsWindowVisible(hwnd) }, 0);
         assert_ne!(unsafe { window_style(hwnd, -20) } & 0x20, 0);
         assert_eq!(unsafe { SendMessageW(hwnd, 0x0084, 0, 0) }, -1);
