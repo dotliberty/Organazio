@@ -7,10 +7,7 @@ use std::sync::mpsc::Receiver;
 const WM_MAGIC: u32 = 0x8005;
 const CLASS: &str = "Organazio.MagicPlace.1";
 const RESTORE: usize = 1;
-const PREVIOUS: usize = 2;
-const NEXT: usize = 3;
 const ADD: usize = 4;
-const APP: usize = 100;
 const PERSONAL: usize = 10000;
 
 struct Gesture {
@@ -62,7 +59,6 @@ pub(super) struct MagicPlaces {
     apps: Vec<App>,
     personal: Vec<App>,
     loaded: bool,
-    catalog_ready: bool,
 }
 
 impl MagicPlaces {
@@ -321,12 +317,7 @@ impl State {
         self.magic.ensure_catalog();
         // Повторный resize снимает гостя с резерва, но не закрывает его окно.
         self.magic.places.remove(&gesture.owner);
-        match MagicPanel::new(
-            place,
-            &self.magic.apps,
-            &self.magic.personal,
-            self.magic.catalog_ready,
-        ) {
+        match MagicPanel::new(place, &self.magic.personal) {
             Ok(panel) => {
                 self.magic.places.insert(
                     gesture.owner,
@@ -360,12 +351,7 @@ impl State {
         if let Some(receiver) = &self.magic.catalog {
             if let Ok(apps) = receiver.try_recv() {
                 self.magic.apps = apps;
-                self.magic.catalog_ready = true;
                 self.magic.catalog = None;
-                for r in self.magic.places.values_mut() {
-                    r.panel
-                        .set_apps(&self.magic.apps, &self.magic.personal, true);
-                }
             }
         }
         if self.magic.places.is_empty() {
@@ -548,7 +534,6 @@ impl State {
             } else {
                 r.panel.show(r.pending.is_none());
             }
-            r.panel.tick();
         }
         if !released.is_empty() {
             for id in released {
@@ -575,24 +560,29 @@ impl State {
         let Some(r) = self.magic.places.get(&owner) else {
             return true;
         };
+        let command = msg.wparam;
+        eprintln!(
+            "Organazio: MagicPlace command={command} alternate={}",
+            msg.lparam == 1
+        );
         if self.paused || self.dragging.is_some() || desktops.current() != Some(r.desktop) {
+            eprintln!(
+                "Organazio: MagicPlace command ignored: paused={}, dragging={}, same_desktop={}",
+                self.paused,
+                self.dragging.is_some(),
+                desktops.current() == Some(r.desktop)
+            );
             return true;
         }
-        let command = msg.wparam;
         if command == RESTORE {
             self.magic.places.remove(&owner);
             self.dirty = true;
             self.pending = None;
             return true;
         }
-        if command == NEXT || command == PREVIOUS {
-            let r = self.magic.places.get_mut(&owner).unwrap();
-            r.panel.page(command == NEXT);
-            return true;
-        }
         if command == ADD {
             let hwnd = r.panel.hwnd;
-            match magic_apps::choose(hwnd) {
+            match magic_apps::choose(hwnd, &self.magic.apps) {
                 Ok(Some(app)) => {
                     let mut personal = self.magic.personal.clone();
                     if !personal.iter().any(|a| a.path == app.path) {
@@ -602,11 +592,8 @@ impl State {
                         Ok(()) => {
                             self.magic.personal = personal;
                             for r in self.magic.places.values_mut() {
-                                r.panel.set_apps(
-                                    &self.magic.apps,
-                                    &self.magic.personal,
-                                    self.magic.catalog_ready,
-                                );
+                                r.panel.set_personal(&self.magic.personal);
+                                r.panel.status("");
                             }
                         }
                         Err(error) => self
@@ -640,11 +627,8 @@ impl State {
                     Ok(()) => {
                         self.magic.personal = personal;
                         for r in self.magic.places.values_mut() {
-                            r.panel.set_apps(
-                                &self.magic.apps,
-                                &self.magic.personal,
-                                self.magic.catalog_ready,
-                            );
+                            r.panel.set_personal(&self.magic.personal);
+                            r.panel.status("");
                         }
                     }
                     Err(error) => self
@@ -658,14 +642,9 @@ impl State {
             }
             return true;
         }
-        let app = if let Some(index) = personal_index {
-            self.magic.personal.get(index)
-        } else {
-            command
-                .checked_sub(APP)
-                .and_then(|i| self.magic.apps.get(i))
-        }
-        .cloned();
+        let app = personal_index
+            .and_then(|index| self.magic.personal.get(index))
+            .cloned();
         let Some(app) = app else {
             return true;
         };
@@ -711,48 +690,28 @@ struct PaintStruct {
     incremental: i32,
     reserved: [u8; 32],
 }
-#[repr(C)]
-#[derive(Default)]
-struct LocalTime {
-    year: u16,
-    month: u16,
-    weekday: u16,
-    day: u16,
-    hour: u16,
-    minute: u16,
-    second: u16,
-    millis: u16,
-}
 #[link(name = "user32")]
 extern "system" {
     fn BeginPaint(hwnd: Hwnd, paint: *mut PaintStruct) -> Handle;
     fn EndPaint(hwnd: Hwnd, paint: *const PaintStruct) -> i32;
 }
-#[link(name = "kernel32")]
-extern "system" {
-    fn GetLocalTime(time: *mut LocalTime);
-}
 
 struct Tile {
     id: usize,
     rect: Rect,
-    label: String,
 }
 
 struct PanelData {
     dpi: u32,
-    apps: Vec<App>,
     personal: Vec<App>,
-    page: usize,
+    icons: Vec<magic_apps::Icon>,
     personal_page: usize,
-    ready: bool,
     status: String,
     tiles: Vec<Tile>,
     colors: Palette,
     font: Handle,
-    clock_font: Handle,
     focused: usize,
-    minute: (u16, u16, u16),
+    pressed: Option<usize>,
 }
 
 struct MagicPanel {
@@ -762,37 +721,33 @@ struct MagicPanel {
 }
 
 impl MagicPanel {
-    fn new(area: Rect, apps: &[App], personal: &[App], ready: bool) -> Result<Self, String> {
+    fn new(area: Rect, personal: &[App]) -> Result<Self, String> {
         let class = wide(CLASS);
         let instance = register_ui_class(&class, procedure)?;
         let font = ui_font("Segoe UI", 13, 500, 96);
-        let clock_font = ui_font("Segoe UI", 34, 600, 96);
         let mut result = Self {
             hwnd: null_mut(),
             visible: Cell::new(false),
             data: Box::new(RefCell::new(PanelData {
                 dpi: 96,
-                apps: apps.to_vec(),
                 personal: personal.to_vec(),
-                page: 0,
+                icons: personal.iter().map(magic_apps::Icon::load).collect(),
                 personal_page: 0,
-                ready,
                 status: String::new(),
                 tiles: Vec::new(),
                 colors: system_appearance().1,
                 font,
-                clock_font,
                 focused: 0,
-                minute: (0, 0, 0),
+                pressed: None,
             })),
         };
-        if font.is_null() || clock_font.is_null() {
+        if font.is_null() {
             return Err(last_error("MagicPlace fonts"));
         }
         // SAFETY: адрес Box стабилен до DestroyWindow; своё TOOLWINDOW исключено из сетки.
         result.hwnd = unsafe {
             CreateWindowExW(
-                0x80,
+                0x80 | 0x08000000 | 0x80000,
                 class.as_ptr(),
                 wide("MagicPlace · Organazio PI Edition").as_ptr(),
                 0x80000000 | 0x02000000,
@@ -815,6 +770,15 @@ impl MagicPanel {
                 -21,
                 (&*result.data as *const RefCell<PanelData>) as isize,
             );
+            if SetLayeredWindowAttributes(
+                result.hwnd,
+                result.data.borrow().colors.transparency_key(),
+                255,
+                1,
+            ) == 0
+            {
+                return Err(last_error("Прозрачность MagicPlace"));
+            }
         }
         result.data.borrow_mut().dpi = unsafe { GetDpiForWindow(result.hwnd) }.max(96);
         result.rebuild();
@@ -844,12 +808,13 @@ impl MagicPanel {
         }
     }
 
-    fn set_apps(&mut self, apps: &[App], personal: &[App], ready: bool) {
+    fn set_personal(&mut self, personal: &[App]) {
         {
             let mut d = self.data.borrow_mut();
-            d.apps = apps.to_vec();
-            d.personal = personal.to_vec();
-            d.ready = ready;
+            if d.personal != personal {
+                d.personal = personal.to_vec();
+                d.icons = personal.iter().map(magic_apps::Icon::load).collect();
+            }
         }
         self.rebuild();
     }
@@ -858,33 +823,6 @@ impl MagicPanel {
         self.data.borrow_mut().status = text.to_owned();
         unsafe {
             InvalidateRect(self.hwnd, null(), 0);
-        }
-    }
-
-    fn page(&mut self, next: bool) {
-        let mut d = self.data.borrow_mut();
-        d.page = if next {
-            d.page.saturating_add(1)
-        } else {
-            d.page.saturating_sub(1)
-        };
-        d.focused = 0;
-        drop(d);
-        self.rebuild();
-    }
-
-    fn tick(&mut self) {
-        let mut time = LocalTime::default();
-        unsafe {
-            GetLocalTime(&mut time);
-        }
-        let minute = (time.day, time.hour, time.minute);
-        let mut d = self.data.borrow_mut();
-        if d.minute != minute {
-            d.minute = minute;
-            unsafe {
-                InvalidateRect(self.hwnd, null(), 0);
-            }
         }
     }
 }
@@ -899,96 +837,44 @@ impl Drop for MagicPanel {
             if !d.font.is_null() {
                 DeleteObject(d.font);
             }
-            if !d.clock_font.is_null() {
-                DeleteObject(d.clock_font);
-            }
         }
     }
 }
 
 impl PanelData {
+    fn hit(&self, l: isize) -> Option<usize> {
+        let x = (l as i16 as i32) * 96 / self.dpi as i32;
+        let y = ((l >> 16) as i16 as i32) * 96 / self.dpi as i32;
+        self.tiles.iter().position(|t| {
+            x >= t.rect.left && x < t.rect.right && y >= t.rect.top && y < t.rect.bottom
+        })
+    }
+
     fn rebuild(&mut self, rect: Rect) {
         self.tiles.clear();
         let layout = geometry::PanelLayout::new(rect.width(), rect.height(), 1);
         let capacity = layout.capacity().max(1);
-        let pages = self.apps.len().div_ceil(capacity).max(1);
-        self.page = self.page.min(pages - 1);
-        for (index, app) in self
-            .apps
-            .iter()
-            .enumerate()
-            .skip(self.page * capacity)
-            .take(layout.capacity())
-        {
-            self.tiles.push(Tile {
-                id: APP + index,
-                rect: layout.cell(index % capacity),
-                label: app.name.clone(),
-            });
-        }
-        let nav = layout.personal.top - 30;
-        self.tiles.push(Tile {
-            id: PREVIOUS,
-            rect: Rect {
-                left: 12,
-                top: nav,
-                right: 48,
-                bottom: nav + 26,
-            },
-            label: "‹".into(),
-        });
-        self.tiles.push(Tile {
-            id: NEXT,
-            rect: Rect {
-                left: 52,
-                top: nav,
-                right: 88,
-                bottom: nav + 26,
-            },
-            label: "›".into(),
-        });
         self.tiles.push(Tile {
             id: RESTORE,
-            rect: Rect {
-                left: (rect.right - 116).max(92),
-                top: nav,
-                right: rect.right - 12,
-                bottom: nav + 26,
-            },
-            label: "В сетку".into(),
+            rect: layout.logo,
         });
-        let width = (layout.personal.width() - 42).max(1);
-        let count = (width / 84).max(1) as usize;
-        let pages = self.personal.len().div_ceil(count).max(1);
+        let pages = self.personal.len().div_ceil(capacity).max(1);
         self.personal_page = self.personal_page.min(pages - 1);
-        for (index, app) in self
+        for (index, _) in self
             .personal
             .iter()
             .enumerate()
-            .skip(self.personal_page * count)
-            .take(count)
+            .skip(self.personal_page * capacity)
+            .take(layout.capacity())
         {
-            let x = layout.personal.left + (index % count) as i32 * (width / count as i32);
             self.tiles.push(Tile {
                 id: PERSONAL + index,
-                rect: Rect {
-                    left: x,
-                    top: layout.personal.top + 14,
-                    right: x + width / count as i32 - 4,
-                    bottom: layout.personal.bottom,
-                },
-                label: app.name.clone(),
+                rect: layout.cell(index % capacity),
             });
         }
         self.tiles.push(Tile {
             id: ADD,
-            rect: Rect {
-                left: layout.personal.right - 36,
-                top: layout.personal.top + 14,
-                right: layout.personal.right,
-                bottom: layout.personal.bottom,
-            },
-            label: "+".into(),
+            rect: layout.add,
         });
         self.focused = self.focused.min(self.tiles.len().saturating_sub(1));
     }
@@ -1004,174 +890,55 @@ impl PanelData {
             SetWindowExtEx(dc, 96, 96, null_mut());
             SetViewportExtEx(dc, self.dpi as i32, self.dpi as i32, null_mut());
             let rect = logical(rect, self.dpi);
-            SetDCBrushColor(dc, self.colors.background);
+            SetDCBrushColor(dc, self.colors.transparency_key());
             FillRect(dc, &rect, GetStockObject(18));
-            let accent = self.colors.text;
-            // Особый геометрический знак PI Edition: плитка + π + свободная ячейка.
-            let logo = Rect {
-                left: 12,
-                top: 10,
-                right: 48,
-                bottom: 46,
-            };
-            SetDCBrushColor(dc, self.colors.header);
-            FillRect(dc, &logo, GetStockObject(18));
-            SetDCBrushColor(dc, accent);
-            for bar in [
-                Rect {
-                    left: 16,
-                    top: 14,
-                    right: 36,
-                    bottom: 16,
-                },
-                Rect {
-                    left: 16,
-                    top: 14,
-                    right: 18,
-                    bottom: 40,
-                },
-                Rect {
-                    left: 16,
-                    top: 38,
-                    right: 28,
-                    bottom: 40,
-                },
-                Rect {
-                    left: 34,
-                    top: 38,
-                    right: 43,
-                    bottom: 43,
-                },
-            ] {
-                FillRect(dc, &bar, GetStockObject(18));
-            }
-            paint_text(
-                dc,
-                "π",
-                Rect {
-                    left: 21,
-                    top: 16,
-                    right: 44,
-                    bottom: 37,
-                },
-                self.font,
-                accent,
-                0x1 | 0x4 | 0x20,
-            );
-            paint_text(
-                dc,
-                "organazio · PI",
-                Rect {
-                    left: 58,
-                    top: 10,
-                    right: rect.right - 10,
-                    bottom: 28,
-                },
-                self.font,
-                self.colors.text,
-                0x20 | 0x8000,
-            );
-            paint_text(
-                dc,
-                if !self.status.is_empty() {
-                    &self.status
-                } else if !self.ready {
-                    "Читаем «Пуск»…"
-                } else if self.apps.is_empty() {
-                    "Добавь своё приложение ↓"
-                } else {
-                    "MagicPlace"
-                },
-                Rect {
-                    left: 58,
-                    top: 28,
-                    right: rect.right - 10,
-                    bottom: 48,
-                },
-                self.font,
-                self.colors.secondary(),
-                0x20 | 0x8000,
-            );
-            let mut time = LocalTime::default();
-            GetLocalTime(&mut time);
-            let compact = rect.height() < 340;
-            paint_text(
-                dc,
-                &format!("{:02}:{:02}", time.hour, time.minute),
-                Rect {
-                    left: 12,
-                    top: if compact { 48 } else { 54 },
-                    right: rect.right - 12,
-                    bottom: if compact { 82 } else { 96 },
-                },
-                if compact { self.font } else { self.clock_font },
-                self.colors.text,
-                0x20 | 0x4,
-            );
-            let days = [
-                "воскресенье",
-                "понедельник",
-                "вторник",
-                "среда",
-                "четверг",
-                "пятница",
-                "суббота",
-            ];
-            paint_text(
-                dc,
-                &format!(
-                    "{} · {:02}.{:02}.{}",
-                    days[usize::from(time.weekday).min(6)],
-                    time.day,
-                    time.month,
-                    time.year
-                ),
-                Rect {
-                    left: if compact { 72 } else { 12 },
-                    top: if compact { 50 } else { 100 },
-                    right: rect.right - 12,
-                    bottom: if compact { 82 } else { 122 },
-                },
-                self.font,
-                self.colors.secondary(),
-                0x20 | 0x8000,
-            );
+            let layout = geometry::PanelLayout::new(rect.width(), rect.height(), 1);
+            paint_wordmark(dc, layout.logo, 96, self.colors.text);
             for (index, tile) in self.tiles.iter().enumerate() {
-                SetDCBrushColor(
-                    dc,
-                    if index == self.focused {
-                        self.colors.outline()
-                    } else {
-                        self.colors.header
-                    },
-                );
+                if tile.id == RESTORE {
+                    continue;
+                }
+                SetDCBrushColor(dc, self.colors.header);
                 FillRect(dc, &tile.rect, GetStockObject(18));
-                let mut text = tile.rect;
-                text.left += 6;
-                text.right -= 6;
+                let mut icon = tile.rect;
+                icon.left += 4;
+                icon.right -= 4;
+                icon.top += 4;
+                icon.bottom -= 4;
+                let drawn = tile
+                    .id
+                    .checked_sub(PERSONAL)
+                    .and_then(|i| self.icons.get(i))
+                    .is_some_and(|image| image.draw(dc, icon));
+                if !drawn {
+                    paint_text(
+                        dc,
+                        if tile.id == ADD { "+" } else { "◇" },
+                        tile.rect,
+                        self.font,
+                        self.colors.text,
+                        0x1 | 0x4,
+                    );
+                }
+                if index == self.focused && self.focused != 0 {
+                    rounded_frame(dc, tile.rect, self.colors.outline(), 4);
+                }
+            }
+            if !self.status.is_empty() {
                 paint_text(
                     dc,
-                    &tile.label,
-                    text,
+                    &self.status,
+                    Rect {
+                        left: 12,
+                        top: layout.grid.top - 32,
+                        right: rect.right - 12,
+                        bottom: layout.grid.top - 4,
+                    },
                     self.font,
-                    self.colors.text,
-                    0x1 | 0x4 | 0x20 | 0x8000,
+                    self.colors.secondary(),
+                    0x1 | 0x8000,
                 );
             }
-            let layout = geometry::PanelLayout::new(rect.width(), rect.height(), 1);
-            paint_text(
-                dc,
-                "Своё · ПКМ убрать · колесо листает",
-                Rect {
-                    left: 12,
-                    top: layout.personal.top - 2,
-                    right: rect.right - 12,
-                    bottom: layout.personal.top + 14,
-                },
-                self.font,
-                self.colors.secondary(),
-                0x20 | 0x8000,
-            );
             RestoreDC(dc, saved);
         }
     }
@@ -1186,6 +953,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, message: u32, w: usize, l: isize
             return DefWindowProcW(hwnd, message, w, l);
         }
         match message {
+            0x0021 => 3, // MA_NOACTIVATE: клик не меняет foreground и не теряется.
             0x000f => {
                 let mut paint: PaintStruct = std::mem::zeroed();
                 let dc = BeginPaint(hwnd, &mut paint);
@@ -1205,27 +973,74 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, message: u32, w: usize, l: isize
                 0
             }
             0x001a | 0x0015 | 0x031a => {
-                if let Ok(mut d) = (*pointer).try_borrow_mut() {
+                let key = if let Ok(mut d) = (*pointer).try_borrow_mut() {
                     d.colors = system_appearance().1;
+                    Some(d.colors.transparency_key())
+                } else {
+                    None
+                };
+                if let Some(key) = key {
+                    SetLayeredWindowAttributes(hwnd, key, 255, 1);
+                }
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
+            0x0201 | 0x0204 => {
+                let hit = if let Ok(mut d) = (*pointer).try_borrow_mut() {
+                    d.pressed = d.hit(l).map(|i| d.tiles[i].id);
+                    if let Some(i) = d.hit(l) {
+                        d.focused = i;
+                    }
+                    d.pressed.is_some()
+                } else {
+                    false
+                };
+                if hit {
+                    SetCapture(hwnd);
                 }
                 InvalidateRect(hwnd, null(), 0);
                 0
             }
             0x0202 | 0x0205 => {
-                if let Ok(d) = (*pointer).try_borrow() {
-                    let x = (l as i16 as i32) * 96 / d.dpi as i32;
-                    let y = ((l >> 16) as i16 as i32) * 96 / d.dpi as i32;
-                    if let Some(tile) = d.tiles.iter().find(|t| {
-                        x >= t.rect.left && x < t.rect.right && y >= t.rect.top && y < t.rect.bottom
-                    }) {
-                        PostMessageW(
-                            hwnd,
-                            WM_MAGIC,
-                            tile.id,
-                            if message == 0x0205 { 1 } else { 0 },
-                        );
-                    }
+                let command = if let Ok(mut d) = (*pointer).try_borrow_mut() {
+                    let pressed = d.pressed.take();
+                    d.hit(l)
+                        .map(|i| d.tiles[i].id)
+                        .filter(|id| Some(*id) == pressed)
+                } else {
+                    None
+                };
+                if GetCapture() == hwnd {
+                    ReleaseCapture();
                 }
+                if let Some(command) = command {
+                    PostMessageW(
+                        hwnd,
+                        WM_MAGIC,
+                        command,
+                        if message == 0x0205 { 1 } else { 0 },
+                    );
+                }
+                0
+            }
+            0x0215 | 0x001f => {
+                if let Ok(mut d) = (*pointer).try_borrow_mut() {
+                    d.pressed = None;
+                }
+                if GetCapture() == hwnd {
+                    ReleaseCapture();
+                }
+                0
+            }
+            0x0005 | 0x02e0 => {
+                let dpi = GetDpiForWindow(hwnd).max(96);
+                let mut rect = Rect::default();
+                GetClientRect(hwnd, &mut rect);
+                if let Ok(mut d) = (*pointer).try_borrow_mut() {
+                    d.dpi = dpi;
+                    d.rebuild(logical(rect, dpi));
+                }
+                InvalidateRect(hwnd, null(), 0);
                 0
             }
             0x020a => {
@@ -1233,27 +1048,12 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, message: u32, w: usize, l: isize
                     let mut rect = Rect::default();
                     GetClientRect(hwnd, &mut rect);
                     let rect = logical(rect, d.dpi);
-                    let layout = geometry::PanelLayout::new(rect.width(), rect.height(), 1);
-                    let mut point = Point {
-                        x: l as i16 as i32,
-                        y: (l >> 16) as i16 as i32,
-                    };
-                    ScreenToClient(hwnd, &mut point);
-                    point.y = point.y * 96 / d.dpi as i32;
                     let back = (w >> 16) as i16 > 0;
-                    if point.y >= layout.personal.top {
-                        d.personal_page = if back {
-                            d.personal_page.saturating_sub(1)
-                        } else {
-                            d.personal_page.saturating_add(1)
-                        };
+                    d.personal_page = if back {
+                        d.personal_page.saturating_sub(1)
                     } else {
-                        d.page = if back {
-                            d.page.saturating_sub(1)
-                        } else {
-                            d.page.saturating_add(1)
-                        };
-                    }
+                        d.personal_page.saturating_add(1)
+                    };
                     d.rebuild(rect);
                 }
                 InvalidateRect(hwnd, null(), 0);
@@ -1282,11 +1082,6 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, message: u32, w: usize, l: isize
     }
 }
 
-#[link(name = "user32")]
-extern "system" {
-    fn ScreenToClient(hwnd: Hwnd, point: *mut Point) -> i32;
-}
-
 fn logical(rect: Rect, dpi: u32) -> Rect {
     let scale = |v: i32| (i64::from(v) * 96 / i64::from(dpi.max(96))) as i32;
     Rect {
@@ -1311,18 +1106,15 @@ mod tests {
     fn data() -> PanelData {
         PanelData {
             dpi: 96,
-            apps: Vec::new(),
             personal: Vec::new(),
-            page: 0,
+            icons: Vec::new(),
             personal_page: 0,
-            ready: true,
             status: String::new(),
             tiles: Vec::new(),
             colors: Palette::default(),
             font: null_mut(),
-            clock_font: null_mut(),
             focused: 0,
-            minute: (0, 0, 0),
+            pressed: None,
         }
     }
 
@@ -1396,12 +1188,10 @@ mod tests {
     }
 
     #[test]
-    fn panel_pagination_and_personal_strip_do_not_overlap() {
+    fn minimal_panel_has_only_logo_add_and_personal_icons() {
         for (w, h) in [(180, 220), (300, 800), (1200, 240)] {
             let mut d = data();
-            d.apps = (0..200).map(app).collect();
             d.personal = (0..32).map(app).collect();
-            d.page = usize::MAX;
             d.personal_page = usize::MAX;
             d.rebuild(Rect {
                 left: 0,
@@ -1409,8 +1199,11 @@ mod tests {
                 right: w,
                 bottom: h,
             });
-            assert!(d.tiles.iter().any(|t| t.id >= APP && t.id < PERSONAL));
             assert!(d.tiles.iter().any(|t| t.id >= PERSONAL));
+            assert!(d
+                .tiles
+                .iter()
+                .all(|t| t.id == RESTORE || t.id == ADD || t.id >= PERSONAL));
             for tile in &d.tiles {
                 assert!(tile.rect.left >= 0 && tile.rect.right <= w);
                 assert!(tile.rect.top >= 0 && tile.rect.bottom <= h);
@@ -1469,12 +1262,16 @@ mod tests {
                 right: -24600,
                 bottom: -24400,
             },
-            &(0..12).map(app).collect::<Vec<_>>(),
             &[app(99)],
-            true,
         )
         .unwrap();
         panel.show(false);
+        assert_ne!(unsafe { window_style(panel.hwnd, -20) } & 0x80000, 0);
+        assert_eq!(
+            unsafe { window_style(panel.hwnd, -20) } & 0x20,
+            0,
+            "interactive elements must not be globally click-through"
+        );
         assert!(!observable(panel.hwnd));
         assert_eq!(unsafe { GetForegroundWindow() }, foreground);
         // Рисование исключительно собственного UI в память, без чтения экрана.
@@ -1496,11 +1293,11 @@ mod tests {
                 };
                 d.rebuild(logical(rect, dpi));
                 d.paint(dc, rect);
-                assert_eq!(GetPixel(dc, 0, 0), d.colors.background);
-                let cell = d.tiles.iter().find(|t| t.id == APP).unwrap().rect;
+                assert_eq!(GetPixel(dc, 0, 0), d.colors.transparency_key());
+                let cell = d.tiles.iter().find(|t| t.id == ADD).unwrap().rect;
                 let x = (cell.left + 2) * dpi as i32 / 96;
                 let y = (cell.top + 2) * dpi as i32 / 96;
-                assert_ne!(GetPixel(dc, x, y), d.colors.background);
+                assert_ne!(GetPixel(dc, x, y), d.colors.transparency_key());
             }
             SelectObject(dc, old);
             DeleteObject(bitmap);
@@ -1508,6 +1305,65 @@ mod tests {
             ReleaseDC(panel.hwnd, compatible);
         }
         panel.status("Проверка");
-        panel.page(true);
+        unsafe {
+            SendMessageW(panel.hwnd, 0x020a, (-120i16 as u16 as usize) << 16, 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "own off-screen HWND only; synthetic mouse messages, no user input or app launch"]
+    fn native_magic_click_delivery_at_multiple_dpi() {
+        let foreground = unsafe { GetForegroundWindow() };
+        let panel = MagicPanel::new(
+            Rect {
+                left: -25000,
+                top: -25000,
+                right: -24600,
+                bottom: -24400,
+            },
+            &[app(0)],
+        )
+        .unwrap();
+        panel.show(false);
+        assert_eq!(unsafe { SendMessageW(panel.hwnd, 0x0021, 0, 0) }, 3);
+        for dpi in [96, 144, 192] {
+            {
+                let mut d = panel.data.borrow_mut();
+                d.dpi = dpi;
+                d.rebuild(Rect {
+                    left: 0,
+                    top: 0,
+                    right: 400,
+                    bottom: 600,
+                });
+            }
+            for id in [RESTORE, ADD, PERSONAL] {
+                let l = {
+                    let d = panel.data.borrow();
+                    let tile = d.tiles.iter().find(|t| t.id == id).unwrap();
+                    let x = (tile.rect.left + tile.rect.width() / 2) * dpi as i32 / 96;
+                    let y = (tile.rect.top + tile.rect.height() / 2) * dpi as i32 / 96;
+                    (x as u16 as isize) | ((y as u16 as isize) << 16)
+                };
+                for (down, up, alternate) in [(0x0201, 0x0202, 0), (0x0204, 0x0205, 1)] {
+                    unsafe {
+                        SendMessageW(panel.hwnd, down, 0, l);
+                        SendMessageW(panel.hwnd, up, 0, l);
+                        let mut msg: Msg = std::mem::zeroed();
+                        assert_ne!(PeekMessageW(&mut msg, panel.hwnd, WM_MAGIC, WM_MAGIC, 1), 0);
+                        assert_eq!((msg.wparam, msg.lparam), (id, alternate));
+                        assert_eq!(PeekMessageW(&mut msg, panel.hwnd, WM_MAGIC, WM_MAGIC, 1), 0);
+                    }
+                }
+                unsafe {
+                    SendMessageW(panel.hwnd, 0x0201, 0, l);
+                    SendMessageW(panel.hwnd, 0x001f, 0, 0);
+                    SendMessageW(panel.hwnd, 0x0202, 0, l);
+                    let mut msg: Msg = std::mem::zeroed();
+                    assert_eq!(PeekMessageW(&mut msg, panel.hwnd, WM_MAGIC, WM_MAGIC, 1), 0);
+                }
+            }
+        }
+        assert_eq!(unsafe { GetForegroundWindow() }, foreground);
     }
 }

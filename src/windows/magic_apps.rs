@@ -11,10 +11,22 @@ pub(super) struct App {
 
 fn allowed(path: &Path) -> bool {
     path.is_absolute()
-        && !path.to_string_lossy().starts_with(r"\\")
+        && matches!(path.components().next(), Some(std::path::Component::Prefix(prefix))
+            if matches!(prefix.kind(), std::path::Prefix::Disk(_)))
         && path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("lnk"))
+}
+
+fn shell_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    // Shell32, в отличие от std::fs, не принимает '/' в локальном пути.
+    let normalized: PathBuf = path.components().collect();
+    normalized
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect()
 }
 
 pub(super) fn scan() -> Receiver<Vec<App>> {
@@ -27,7 +39,7 @@ pub(super) fn scan() -> Receiver<Vec<App>> {
             .flatten()
         {
             collect(
-                &PathBuf::from(root).join("Microsoft/Windows/Start Menu/Programs"),
+                &PathBuf::from(root).join(r"Microsoft\Windows\Start Menu\Programs"),
                 0,
                 &mut budget,
                 &mut apps,
@@ -155,30 +167,61 @@ pub(super) fn save_personal(apps: &[App]) -> Result<(), String> {
 }
 
 #[repr(C)]
-struct OpenFileName {
-    size: u32,
-    owner: Hwnd,
-    instance: Handle,
-    filter: *const u16,
-    custom_filter: *mut u16,
-    max_custom: u32,
-    filter_index: u32,
-    file: *mut u16,
-    max_file: u32,
-    file_title: *mut u16,
-    max_title: u32,
-    initial_dir: *const u16,
-    title: *const u16,
-    flags: u32,
-    file_offset: u16,
-    extension_offset: u16,
-    default_extension: *const u16,
-    data: isize,
-    hook: Handle,
-    template: *const u16,
-    reserved: Handle,
-    reserved2: u32,
-    flags_ex: u32,
+struct ShellFileInfo {
+    icon: Handle,
+    index: i32,
+    attributes: u32,
+    display_name: [u16; 260],
+    type_name: [u16; 80],
+}
+
+pub(super) struct Icon(Handle);
+
+impl Icon {
+    pub(super) fn load(app: &App) -> Self {
+        let path = shell_path(&app.path);
+        // SAFETY: локальный путь и выходной буфер правильного размера.
+        unsafe {
+            let mut info: ShellFileInfo = std::mem::zeroed();
+            SHGetFileInfoW(
+                path.as_ptr(),
+                0,
+                &mut info,
+                size_of::<ShellFileInfo>() as u32,
+                0x100,
+            );
+            Self(info.icon)
+        }
+    }
+
+    pub(super) unsafe fn draw(&self, dc: Handle, rect: Rect) -> bool {
+        // SAFETY: заимствованный DC, принадлежащая нам иконка и положительный размер.
+        !self.0.is_null()
+            && unsafe {
+                DrawIconEx(
+                    dc,
+                    rect.left,
+                    rect.top,
+                    self.0,
+                    rect.width(),
+                    rect.height(),
+                    0,
+                    null_mut(),
+                    3,
+                ) != 0
+            }
+    }
+}
+
+impl Drop for Icon {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: SHGFI_ICON передал владение этим HICON.
+            unsafe {
+                DestroyIcon(self.0);
+            }
+        }
+    }
 }
 
 #[repr(C)]
@@ -200,14 +243,43 @@ struct ShellExecuteInfo {
     process: Handle,
 }
 
-#[link(name = "comdlg32")]
+#[link(name = "user32")]
 extern "system" {
-    fn GetOpenFileNameW(info: *mut OpenFileName) -> i32;
-    fn CommDlgExtendedError() -> u32;
+    fn CreatePopupMenu() -> Handle;
+    fn AppendMenuW(menu: Handle, flags: u32, id: usize, text: *const u16) -> i32;
+    fn DestroyMenu(menu: Handle) -> i32;
+    fn TrackPopupMenu(
+        menu: Handle,
+        flags: u32,
+        x: i32,
+        y: i32,
+        reserved: i32,
+        owner: Hwnd,
+        rect: *const Rect,
+    ) -> i32;
+    fn DrawIconEx(
+        dc: Handle,
+        x: i32,
+        y: i32,
+        icon: Handle,
+        width: i32,
+        height: i32,
+        step: u32,
+        brush: Handle,
+        flags: u32,
+    ) -> i32;
+    fn DestroyIcon(icon: Handle) -> i32;
 }
 #[link(name = "shell32")]
 extern "system" {
     fn ShellExecuteExW(info: *mut ShellExecuteInfo) -> i32;
+    fn SHGetFileInfoW(
+        path: *const u16,
+        attributes: u32,
+        info: *mut ShellFileInfo,
+        size: u32,
+        flags: u32,
+    ) -> usize;
 }
 #[link(name = "kernel32")]
 extern "system" {
@@ -215,44 +287,87 @@ extern "system" {
     fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
 }
 
-pub(super) fn choose(owner: Hwnd) -> Result<Option<App>, String> {
-    let filter: Vec<u16> = "Приложения и ярлыки (*.exe;*.lnk)\0*.exe;*.lnk\0\0"
-        .encode_utf16()
-        .collect();
-    let title = wide("MagicPlace — своё приложение");
-    let mut buffer = vec![0u16; 32768];
-    // SAFETY: POD-структура и буферы живут весь модальный системный вызов.
-    let mut info: OpenFileName = unsafe { std::mem::zeroed() };
-    info.size = size_of::<OpenFileName>() as u32;
-    info.owner = owner;
-    info.filter = filter.as_ptr();
-    info.filter_index = 1;
-    info.file = buffer.as_mut_ptr();
-    info.max_file = buffer.len() as u32;
-    info.title = title.as_ptr();
-    info.flags = 0x80000 | 0x1000 | 0x800 | 0x8 | 0x100000; // Explorer, existing, no chdir, no link dereference.
-    if unsafe { GetOpenFileNameW(&mut info) } == 0 {
-        let error = unsafe { CommDlgExtendedError() };
-        return if error == 0 {
-            Ok(None)
+struct Menu(Handle);
+impl Menu {
+    fn new() -> Result<Self, String> {
+        let handle = unsafe { CreatePopupMenu() };
+        if handle.is_null() {
+            Err(last_error("Меню «Пуск»"))
         } else {
-            Err(format!("Диалог выбора: {error:#x}"))
-        };
+            Ok(Self(handle))
+        }
     }
-    use std::os::windows::ffi::OsStringExt;
-    let len = buffer.iter().position(|&n| n == 0).unwrap_or(buffer.len());
-    let path = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len]));
-    if !allowed(&path) || !path.is_file() {
-        return Err("Выбери локальное приложение EXE или ярлык LNK".into());
+}
+impl Drop for Menu {
+    fn drop(&mut self) {
+        // SAFETY: корневое меню владеет также присоединёнными подменю.
+        unsafe {
+            DestroyMenu(self.0);
+        }
     }
-    Ok(Some(App {
-        name: path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
-        path,
-    }))
+}
+
+pub(super) fn choose(owner: Hwnd, apps: &[App]) -> Result<Option<App>, String> {
+    if apps.is_empty() {
+        return Err("Ярлыки «Пуска» ещё не доступны".into());
+    }
+    let menu = Menu::new()?;
+    for (group, chunk) in apps.chunks(24).enumerate() {
+        let submenu = Menu::new()?;
+        for (index, app) in chunk.iter().enumerate() {
+            let label = wide(&app.name.replace('&', "&&"));
+            if unsafe { AppendMenuW(submenu.0, 0, group * 24 + index + 1, label.as_ptr()) } == 0 {
+                return Err(last_error("Пункт приложения"));
+            }
+        }
+        let label = wide(
+            &format!("{} — {}", chunk[0].name, chunk[chunk.len() - 1].name).replace('&', "&&"),
+        );
+        if unsafe { AppendMenuW(menu.0, 0x10, submenu.0 as usize, label.as_ptr()) } == 0 {
+            return Err(last_error("Группа приложений"));
+        }
+        std::mem::forget(submenu); // Владение перешло корневому меню.
+    }
+    let mut cursor = Point::default();
+    if unsafe { GetCursorPos(&mut cursor) } == 0 {
+        return Err(last_error("Положение меню"));
+    }
+    // Системному popup нужен foreground-владелец для нормальной отмены по клику снаружи.
+    // Это только явное открытие «+»; обычные иконки панель не активируют.
+    let previous = unsafe {
+        let hwnd = GetForegroundWindow();
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        WindowId {
+            hwnd: hwnd as isize,
+            pid,
+        }
+    };
+    if unsafe { SetForegroundWindow(owner) } == 0 {
+        return Err("Windows не разрешила открыть меню приложений".into());
+    }
+    // SAFETY: синхронное меню только нашего HWND; возвращает ID, а не WM_COMMAND.
+    let selected = unsafe {
+        TrackPopupMenu(
+            menu.0,
+            0x100 | 0x80 | 0x2,
+            cursor.x,
+            cursor.y,
+            0,
+            owner,
+            null(),
+        )
+    };
+    unsafe {
+        PostMessageW(owner, 0, 0, 0);
+        if GetForegroundWindow() == owner && previous.live() {
+            SetForegroundWindow(previous.handle());
+        }
+    }
+    Ok(selected
+        .checked_sub(1)
+        .and_then(|i| apps.get(i as usize))
+        .cloned())
 }
 
 pub(super) struct Launch {
@@ -283,8 +398,7 @@ pub(super) fn launch(app: &App, owner: Hwnd) -> Result<Launch, String> {
     if !allowed(&app.path) || !app.path.is_file() {
         return Err("Ярлык или приложение недоступны".into());
     }
-    use std::os::windows::ffi::OsStrExt;
-    let path: Vec<u16> = app.path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let path = shell_path(&app.path);
     let verb = wide("open");
     // SAFETY: ShellExecute получает путь, не командную строку. Никакого runas.
     let mut info: ShellExecuteInfo = unsafe { std::mem::zeroed() };
@@ -312,12 +426,36 @@ pub(super) fn launch(app: &App, owner: Hwnd) -> Result<Launch, String> {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "read-only local Start Menu catalogue and one system icon; no launch or user windows"]
+    fn native_start_catalogue_and_icon() {
+        struct ComGuard;
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+        assert!(unsafe { CoInitializeEx(null(), 2) } >= 0);
+        let _com = ComGuard;
+        let apps = scan()
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        assert!(!apps.is_empty(), "локальные ярлыки «Пуска» доступны");
+        assert!(apps.len() <= 8192);
+        assert!(apps.iter().all(|a| allowed(&a.path) && !a.name.is_empty()));
+        assert!(apps.iter().take(16).any(|app| !Icon::load(app).0.is_null()));
+    }
+
+    #[test]
     fn personal_list_accepts_only_local_executable_paths() {
         assert!(parse_personal(r#"["C:\\Apps\\hello.exe","D:\\Links\\hello.lnk"]"#).is_ok());
         for text in [
             r#"["calc.exe"]"#,
             r#"["https://example.com/a.exe"]"#,
             r#"["\\\\server\\a.exe"]"#,
+            r#"["//server/a.exe"]"#,
+            r#"["\\\\?\\C:\\a.exe"]"#,
             r#"["C:\\a.cmd"]"#,
             "{}",
             "[42]",
@@ -326,11 +464,20 @@ mod tests {
         }
     }
     #[test]
+    fn shell_paths_normalize_separators_without_losing_unicode() {
+        let encoded = shell_path(Path::new("C:\\Программы/Тест/app.lnk"));
+        assert_eq!(encoded.last(), Some(&0));
+        assert_eq!(
+            String::from_utf16(&encoded[..encoded.len() - 1]).unwrap(),
+            "C:\\Программы\\Тест\\app.lnk"
+        );
+    }
+    #[test]
     fn native_shell_struct_sizes() {
         #[cfg(target_pointer_width = "64")]
         {
             assert_eq!(size_of::<ShellExecuteInfo>(), 112);
-            assert_eq!(size_of::<OpenFileName>(), 152);
+            assert_eq!(size_of::<ShellFileInfo>(), 696);
         }
     }
 }

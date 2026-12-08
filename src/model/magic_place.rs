@@ -146,30 +146,42 @@ pub struct PanelLayout {
     pub columns: usize,
     pub rows: usize,
     pub grid: Rect,
-    pub personal: Rect,
+    pub logo: Rect,
+    pub add: Rect,
 }
 
 impl PanelLayout {
     pub fn new(width: i32, height: i32, scale: i32) -> Self {
         let s = scale.max(1);
-        let compact = height < 340 * s;
-        let personal = Rect {
-            left: 12 * s,
-            top: (height - 60 * s).max(0),
-            right: width - 12 * s,
-            bottom: height - 12 * s,
+        let width = width.max(0);
+        let height = height.max(0);
+        let left = (12 * s).min(width);
+        let top = (height - 52 * s).max(0);
+        let strip = Rect {
+            left,
+            top,
+            right: (width - 56 * s).max(left),
+            bottom: (height - 12 * s).max(top),
         };
-        let grid = Rect {
-            left: 12 * s,
-            top: if compact { 90 * s } else { 140 * s },
-            right: width - 12 * s,
-            bottom: personal.top - 34 * s,
+        let logo_width = (width - 32 * s).clamp(0, 360 * s);
+        let logo_height = (logo_width * 9 / 50).min((strip.top - 24 * s).max(0));
+        let logo = Rect {
+            left: (width - logo_width) / 2,
+            top: (strip.top - logo_height) / 2,
+            right: (width + logo_width) / 2,
+            bottom: (strip.top + logo_height) / 2,
         };
         Self {
-            columns: (grid.width() / (108 * s)).max(1) as usize,
-            rows: (grid.height() / (if compact { 34 * s } else { 68 * s })).max(0) as usize,
-            grid,
-            personal,
+            columns: (strip.width() / (44 * s)).max(1) as usize,
+            rows: usize::from(strip.width() >= 40 * s && strip.height() >= 40 * s),
+            grid: strip,
+            logo,
+            add: Rect {
+                left: (width - 52 * s).max(0),
+                top: strip.top,
+                right: (width - 12 * s).max(0),
+                bottom: strip.bottom,
+            },
         }
     }
 
@@ -189,8 +201,8 @@ impl PanelLayout {
         Rect {
             left,
             top,
-            right: left + w - 4,
-            bottom: top + h - 4,
+            right: left + w.min(h),
+            bottom: top + h,
         }
     }
 }
@@ -277,14 +289,17 @@ mod tests {
         assert_eq!(launched_window(0, &[], &[(2, 0)]), None);
     }
     #[test]
-    fn panel_cells_stay_above_personal_strip() {
+    fn icon_strip_stays_below_logo_and_before_add() {
         for (w, h) in [(180, 220), (400, 800), (1200, 250)] {
             let layout = PanelLayout::new(w, h, 1);
             for i in 0..layout.capacity() {
                 let cell = layout.cell(i);
                 assert!(cell.left >= 0 && cell.right <= w);
-                assert!(cell.bottom < layout.personal.top);
+                assert!(cell.top > layout.logo.bottom);
+                assert!(cell.right <= layout.add.left);
+                assert_eq!(cell.width(), cell.height());
             }
         }
+        assert_eq!(PanelLayout::new(40, 40, 1).capacity(), 0);
     }
 }

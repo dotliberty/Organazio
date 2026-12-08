@@ -1,9 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 100 100">
   <title>Organazio — PI Edition</title>
-  <desc>Оригинальный знак: незамкнутая плитка, π и отдельное свободное место MagicPlace.</desc>
-  <rect x="28" y="28" width="456" height="456" rx="112" fill="#141820"/>
-  <path d="M116 132H328M116 132V380H242" fill="none" stroke="#92E6B5" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M178 208H370M222 212V326M326 212V304Q326 330 350 330" fill="none" stroke="#F0F4FA" stroke-width="26" stroke-linecap="round"/>
-  <rect x="298" y="366" width="82" height="48" rx="14" fill="#92E6B5"/>
-  <circle cx="394" cy="132" r="13" fill="#92E6B5"/>
+  <desc>Векторная интерпретация рисунка владельца: синий рукописный контур и белый знак π, без фоновой плашки.</desc>
+  <g fill="none" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+    <path stroke="#004cff" d="M7 94C9 64 9 28 16 12C30 3 66 4 89 15C99 32 94 66 93 88C69 98 29 92 7 94M7 94C29 72 48 24 62 17C76 7 54 65 45 83M45 83C63 65 85 14 87 26C90 44 72 76 71 87M71 87C80 88 85 66 88 56"/>
+    <path stroke="#fff" d="M22 50C20 21 36 20 55 12M34 24C34 46 26 65 25 79M46 23C44 46 37 65 43 61"/>
+  </g>
 </svg>

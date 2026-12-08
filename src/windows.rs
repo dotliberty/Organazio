@@ -1923,43 +1923,180 @@ unsafe fn draw_wordmark(item: &DrawItem, theme: &PanelTheme) {
             return;
         }
         FillRect(item.dc, &item.rect, theme.surface());
-        let dpi = GetDpiForWindow(item.hwnd).max(96) as i32;
-        let columns = (WORDMARK.len() as i32 + 1) * 5 - 1;
+        paint_wordmark(
+            item.dc,
+            item.rect,
+            GetDpiForWindow(item.hwnd).max(96),
+            theme.colors.get().text,
+        );
+        RestoreDC(item.dc, saved);
+    }
+}
+
+unsafe fn paint_wordmark(dc: Handle, rect: Rect, dpi: u32, color: u32) {
+    // SAFETY: заимствованный DC, тот же bitmap-wordmark для всех собственных панелей.
+    unsafe {
+        let sign = paint_bitmap_word(dc, rect, dpi, color, &WORDMARK, 4, 8);
+        paint_pi_sign(dc, sign);
+    }
+}
+
+unsafe fn paint_bitmap_word(
+    dc: Handle,
+    rect: Rect,
+    dpi: u32,
+    color: u32,
+    glyphs: &[[u8; 7]],
+    glyph_width: i32,
+    trailing_columns: i32,
+) -> Rect {
+    // SAFETY: bitmap-массивы содержат 4/5-колоночные glyph, DC заимствован.
+    unsafe {
+        let dpi = dpi as i32;
+        let advance = glyph_width + 1;
+        let columns = (glyphs.len() as i32 * advance - 1 + trailing_columns).max(1);
         let stroke = (dpi / 96).max(1);
         let cx = (7 * dpi / 96)
-            .min((item.rect.width() - 2 * stroke) / columns)
+            .min((rect.width() - 2 * stroke) / columns)
             .max(1);
-        let cy = (6 * dpi / 96)
-            .min((item.rect.height() - 2 * stroke) / 7)
-            .max(1);
-        let left = item.rect.left + (item.rect.width() - columns * cx) / 2;
-        let top = item.rect.top + (item.rect.height() - 7 * cy) / 2;
-        for (outline, color) in [(0, theme.colors.get().text)] {
-            SetDCBrushColor(item.dc, color);
-            for (index, glyph) in WORDMARK
-                .iter()
-                .chain(std::iter::once(&crate::theme::PI_MARK))
-                .enumerate()
-            {
-                for (row, bits) in glyph.iter().enumerate() {
-                    for column in 0..4 {
-                        if bits & (1 << (3 - column)) == 0 {
-                            continue;
-                        }
-                        let x = left + (index as i32 * 5 + column) * cx;
-                        let y = top + row as i32 * cy;
-                        let rect = Rect {
-                            left: x - outline,
-                            top: y - outline,
-                            right: x + cx + outline,
-                            bottom: y + cy + outline,
-                        };
-                        FillRect(item.dc, &rect, GetStockObject(18));
+        let cy = (6 * dpi / 96).min((rect.height() - 2 * stroke) / 7).max(1);
+        let left = rect.left + (rect.width() - columns * cx) / 2;
+        let top = rect.top + (rect.height() - 7 * cy) / 2;
+        SetDCBrushColor(dc, color);
+        for (index, glyph) in glyphs.iter().enumerate() {
+            for (row, bits) in glyph.iter().enumerate() {
+                for column in 0..glyph_width {
+                    if bits & (1 << (glyph_width - 1 - column)) == 0 {
+                        continue;
                     }
+                    let x = left + (index as i32 * advance + column) * cx;
+                    let y = top + row as i32 * cy;
+                    let rect = Rect {
+                        left: x,
+                        top: y,
+                        right: x + cx,
+                        bottom: y + cy,
+                    };
+                    FillRect(dc, &rect, GetStockObject(18));
                 }
             }
         }
+        Rect {
+            left: left + (glyphs.len() as i32 * advance).min(columns) * cx,
+            top,
+            right: left + columns * cx,
+            bottom: top + 7 * cy,
+        }
+    }
+}
+
+unsafe fn draw_keys_title(item: &DrawItem, theme: &PanelTheme) {
+    // SAFETY: owner-draw DC и подпись принадлежат собственному STATIC.
+    unsafe {
+        let saved = SaveDC(item.dc);
+        if saved == 0 {
+            return;
+        }
+        FillRect(item.dc, &item.rect, theme.surface());
+        let mut label = [0u16; 32];
+        GetWindowTextW(item.hwnd, label.as_mut_ptr(), label.len() as i32);
+        let glyphs: &[[u8; 7]] = if label[0] == 'K' as u16 {
+            &crate::theme::KEYS_EN
+        } else {
+            &crate::theme::KEYS_RU
+        };
+        paint_bitmap_word(
+            item.dc,
+            item.rect,
+            GetDpiForWindow(item.hwnd).max(96),
+            theme.colors.get().text,
+            glyphs,
+            5,
+            0,
+        );
         RestoreDC(item.dc, saved);
+    }
+}
+
+unsafe fn paint_pi_sign(dc: Handle, rect: Rect) {
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreatePen(style: i32, width: i32, color: u32) -> Handle;
+        fn PolyBezier(dc: Handle, points: *const Point, count: u32) -> i32;
+    }
+    // SAFETY: собственные перья освобождаются после восстановления прежнего объекта DC.
+    unsafe {
+        for (color, paths) in [
+            (
+                crate::theme::rgb(0, 76, 255),
+                &[
+                    &[
+                        (7, 94),
+                        (9, 64),
+                        (9, 28),
+                        (16, 12),
+                        (30, 3),
+                        (66, 4),
+                        (89, 15),
+                        (99, 32),
+                        (94, 66),
+                        (93, 88),
+                        (69, 98),
+                        (29, 92),
+                        (7, 94),
+                    ][..],
+                    &[
+                        (7, 94),
+                        (29, 72),
+                        (48, 24),
+                        (62, 17),
+                        (76, 7),
+                        (54, 65),
+                        (45, 83),
+                    ][..],
+                    &[
+                        (45, 83),
+                        (63, 65),
+                        (85, 14),
+                        (87, 26),
+                        (90, 44),
+                        (72, 76),
+                        (71, 87),
+                    ][..],
+                    &[(71, 87), (80, 88), (85, 66), (88, 56)][..],
+                ][..],
+            ),
+            (
+                crate::theme::rgb(255, 255, 255),
+                &[
+                    &[(22, 50), (20, 21), (36, 20), (55, 12)][..],
+                    &[(34, 24), (34, 46), (26, 65), (25, 79)][..],
+                    &[(46, 23), (44, 46), (37, 65), (43, 61)][..],
+                ][..],
+            ),
+        ] {
+            let pen = CreatePen(
+                0,
+                ((rect.width().min(rect.height()) + 10) / 22).max(1),
+                color,
+            );
+            if pen.is_null() {
+                continue;
+            }
+            let old = SelectObject(dc, pen);
+            for path in paths {
+                let points: Vec<Point> = path
+                    .iter()
+                    .map(|&(x, y)| Point {
+                        x: rect.left + x * rect.width() / 100,
+                        y: rect.top + y * rect.height() / 100,
+                    })
+                    .collect();
+                PolyBezier(dc, points.as_ptr(), points.len() as u32);
+            }
+            SelectObject(dc, old);
+            DeleteObject(pen);
+        }
     }
 }
 
@@ -2336,6 +2473,7 @@ unsafe extern "system" fn panel_procedure(
                     if item.control_type == 5 {
                         match item.control_id as usize - STATIC_ID {
                             1 => draw_shortcuts(item, theme),
+                            2 => draw_keys_title(item, theme),
                             _ => draw_wordmark(item, theme),
                         }
                         return 1;
@@ -2727,7 +2865,7 @@ impl PanelWindow {
             SetWindowLongW(self.hwnd, -21, Rc::as_ptr(&theme) as i32);
             self.theme = Some(theme);
             for index in 0..self.children.len() {
-                let extra = if index < 2 { 0x000d } else { 0 };
+                let extra = 0x000d; // Все три STATIC рисуются общим пиксельным оформлением.
                 self.children[index] = CreateWindowExW(
                     0,
                     wide("STATIC").as_ptr(),

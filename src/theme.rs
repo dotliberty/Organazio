@@ -14,8 +14,22 @@ pub const WORDMARK: [[u8; 7]; 9] = [
     [0, 15, 9, 9, 9, 15, 0],  // o
 ];
 
-/// Дополнительный знак выбранного выпуска 1.3.14 PI Edition.
-pub const PI_MARK: [u8; 7] = [0, 15, 10, 10, 10, 11, 0];
+/// Пятиколоночные пиксельные заголовки: кириллическая «ш» сохраняет три штриха.
+pub const KEYS_RU: [[u8; 7]; 7] = [
+    [0, 17, 18, 28, 18, 17, 0], // к
+    [0, 7, 9, 17, 17, 17, 0],   // л
+    [0, 14, 1, 15, 17, 15, 0],  // а
+    [0, 30, 17, 30, 17, 30, 0], // в
+    [0, 17, 19, 21, 25, 17, 0], // и
+    [0, 21, 21, 21, 21, 31, 0], // ш
+    [0, 17, 19, 21, 25, 17, 0], // и
+];
+pub const KEYS_EN: [[u8; 7]; 4] = [
+    [0, 17, 18, 28, 18, 17, 0], // k
+    [0, 31, 17, 31, 16, 31, 0], // e
+    [0, 17, 17, 15, 1, 14, 0],  // y
+    [0, 15, 16, 14, 1, 30, 0],  // s
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Theme {
@@ -99,6 +113,17 @@ impl Palette {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pixel_titles_have_complete_bounded_localized_glyphs() {
+        assert_eq!(super::KEYS_RU.len(), "клавиши".chars().count());
+        assert_eq!(super::KEYS_EN.len(), "keys".len());
+        for glyph in super::KEYS_RU.iter().chain(super::KEYS_EN.iter()) {
+            assert!(glyph.iter().all(|&row| row < 32));
+            assert!(glyph.iter().any(|&row| row != 0));
+        }
+        assert_eq!(super::KEYS_RU[5][1], 0b10101);
+    }
+
     use super::*;
 
     #[test]

@@ -1383,6 +1383,73 @@ fn native_panel_palettes() {
             bitmap,
             old: SelectObject(dc, bitmap),
         };
+        assert_eq!(
+            window_style(panel.children[2], -16) & 0x1f,
+            0x0d,
+            "keys title is owner-drawn, not a system-font STATIC"
+        );
+        for language in [Language::Russian, Language::English] {
+            panel.populate(language, 96).unwrap();
+            let colors = Palette::for_theme(Theme::Dark, Palette::default());
+            panel.apply_theme(Theme::Dark, colors).unwrap();
+            let mut label = [0u16; 32];
+            let length = GetWindowTextW(panel.children[2], label.as_mut_ptr(), 32) as usize;
+            assert_eq!(
+                String::from_utf16_lossy(&label[..length]),
+                language.text("Keys", "Клавиши")
+            );
+            let item = DrawItem {
+                control_type: 5,
+                control_id: (STATIC_ID + 2) as u32,
+                item_id: 0,
+                action: 1,
+                state: 0,
+                hwnd: panel.children[2],
+                dc,
+                rect: Rect {
+                    left: 0,
+                    top: 0,
+                    right: 240,
+                    bottom: 44,
+                },
+                data: 0,
+            };
+            assert_eq!(
+                SendMessageW(
+                    panel.hwnd,
+                    0x002b,
+                    STATIC_ID + 2,
+                    (&item as *const DrawItem) as isize
+                ),
+                1
+            );
+            let glyphs: &[[u8; 7]] = if language == Language::Russian {
+                &crate::theme::KEYS_RU
+            } else {
+                &crate::theme::KEYS_EN
+            };
+            let dpi = GetDpiForWindow(panel.children[2]).max(96) as i32;
+            let stroke = (dpi / 96).max(1);
+            let cx = (7 * dpi / 96)
+                .min((240 - 2 * stroke) / (glyphs.len() as i32 * 6 - 1))
+                .max(1);
+            let cy = (6 * dpi / 96).min((44 - 2 * stroke) / 7).max(1);
+            let expected = glyphs
+                .iter()
+                .flatten()
+                .map(|row| row.count_ones() as usize)
+                .sum::<usize>()
+                * (cx * cy) as usize;
+            let ink = (0..44)
+                .flat_map(|y| (0..240).map(move |x| (x, y)))
+                .filter(|&(x, y)| GetPixel(dc, x, y) == colors.text)
+                .count();
+            assert_eq!(
+                ink, expected,
+                "title uses exact block glyphs without system font substitution"
+            );
+            capture.export(&format!("keys-title-{language:?}.bmp"));
+        }
         for mode in [Theme::Light, Theme::Dark] {
             let startup = StartupWindow::create(false).unwrap();
             let colors = Palette::for_theme(mode, Palette::default());
@@ -1395,12 +1462,23 @@ fn native_panel_palettes() {
                 .count();
             assert!(ink > 500, "startup wordmark must render");
             let stroke = (0..112)
-                .flat_map(|y| (0..420).map(move |x| (x, y)))
+                .flat_map(|y| (0..210).map(move |x| (x, y)))
                 .filter(|&(x, y)| {
                     GetPixel(dc, x, y) == if mode == Theme::Light { 0xffffff } else { 0 }
                 })
                 .count();
-            assert_eq!(stroke, 0, "soft shadow must not add hard wordmark strokes");
+            assert_eq!(
+                stroke, 0,
+                "letters have no hard outline; the separate PI sign deliberately uses white"
+            );
+            let blue = (0..112)
+                .flat_map(|y| (0..420).map(move |x| (x, y)))
+                .filter(|&(x, y)| GetPixel(dc, x, y) == crate::theme::rgb(0, 76, 255))
+                .count();
+            assert!(
+                blue > 20,
+                "shared wordmark includes the owner's blue PI sign"
+            );
             assert_eq!(IsWindowVisible(startup.hwnd), 0);
             capture.export(&format!("startup-{mode:?}.bmp"));
         }
