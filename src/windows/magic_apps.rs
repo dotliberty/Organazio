@@ -9,6 +9,28 @@ pub(super) struct App {
     pub path: PathBuf,
 }
 
+pub(super) fn existing_windows() -> Result<Vec<WindowId>, String> {
+    unsafe extern "system" fn visit(hwnd: Hwnd, data: isize) -> i32 {
+        // SAFETY: синхронное перечисление, только HWND/PID, без чтения содержимого.
+        unsafe {
+            let windows = &mut *(data as *mut Vec<WindowId>);
+            let mut pid = 0;
+            if GetWindowThreadProcessId(hwnd, &mut pid) != 0 {
+                windows.push(WindowId {
+                    hwnd: hwnd as isize,
+                    pid,
+                });
+            }
+        }
+        1
+    }
+    let mut windows = Vec::new();
+    if unsafe { EnumWindows(visit, (&mut windows as *mut Vec<WindowId>) as isize) } == 0 {
+        return Err(last_error("Снимок существующих окон перед запуском"));
+    }
+    Ok(windows)
+}
+
 fn allowed(path: &Path) -> bool {
     path.is_absolute()
         && matches!(path.components().next(), Some(std::path::Component::Prefix(prefix))

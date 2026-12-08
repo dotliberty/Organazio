@@ -2026,6 +2026,10 @@ unsafe fn paint_pi_sign(dc: Handle, rect: Rect) {
     }
     // SAFETY: собственные перья освобождаются после восстановления прежнего объекта DC.
     unsafe {
+        let size = rect.width().min(rect.height());
+        let Some(rect) = centered_rect(rect, (size, size)) else {
+            return;
+        };
         for (color, paths) in [
             (
                 crate::theme::rgb(0, 76, 255),
@@ -3125,11 +3129,32 @@ impl PanelWindow {
                     Ok(())
                 }
             };
+            let dpi = GetDpiForWindow(self.hwnd).max(96) as i32;
+            let logo_width = 360 * dpi / 96;
+            let logo_height = 72 * dpi / 96;
+            let logo_x = if page == Page::Home {
+                (client.width() - logo_width) / 2
+            } else {
+                client.width() - logo_width - 24 * dpi / 96
+            };
+            if MoveWindow(
+                self.children[0],
+                logo_x,
+                if page == Page::Home {
+                    32 * dpi / 96
+                } else {
+                    16 * dpi / 96
+                },
+                logo_width,
+                logo_height,
+                1,
+            ) == 0
+            {
+                return Err(last_error("Размер общего логотипа"));
+            }
             if page == Page::Home {
-                place(self.children[0], 140, 32, 360, 72)?;
                 place(self.buttons[MENU_ACTIONS.len() + 1], 220, 370, 200, 40)?;
             } else {
-                place(self.children[0], 800, 22, 240, 48)?;
                 place(self.children[1], 24, 108, 1052, 510)?;
                 place(self.buttons[MENU_ACTIONS.len() + 1], 876, 668, 200, 40)?;
                 place(self.children[2], 88, 24, 240, 44)?;

@@ -148,39 +148,54 @@ pub struct PanelLayout {
     pub grid: Rect,
     pub logo: Rect,
     pub add: Rect,
+    pub date: Rect,
 }
 
 impl PanelLayout {
-    pub fn new(width: i32, height: i32, scale: i32) -> Self {
+    pub fn new(width: i32, height: i32, scale: i32, items: usize) -> Self {
         let s = scale.max(1);
         let width = width.max(0);
         let height = height.max(0);
-        let left = (12 * s).min(width);
-        let top = (height - 52 * s).max(0);
-        let strip = Rect {
-            left,
-            top,
-            right: (width - 56 * s).max(left),
-            bottom: (height - 12 * s).max(top),
-        };
-        let logo_width = (width - 32 * s).clamp(0, 360 * s);
-        let logo_height = (logo_width * 9 / 50).min((strip.top - 24 * s).max(0));
+        let available = (width - 24 * s).max(0);
+        let capacity = ((available + 4 * s) / (32 * s)).saturating_sub(1).max(0) as usize;
+        let visible = items.min(capacity);
+        let strip_width = ((visible as i32 + 1) * 32 * s - 4 * s).min(width);
+        let logo_width = available.min(360 * s);
+        let logo_height = (logo_width * 7 / 52 + 2 * s)
+            .min(44 * s)
+            .min((height - 64 * s).max(0));
+        let top = ((height - logo_height - 64 * s) / 2).max(0);
         let logo = Rect {
             left: (width - logo_width) / 2,
-            top: (strip.top - logo_height) / 2,
+            top,
             right: (width + logo_width) / 2,
-            bottom: (strip.top + logo_height) / 2,
+            bottom: top + logo_height,
+        };
+        let strip = Rect {
+            left: (width - strip_width) / 2,
+            top: (logo.bottom + 8 * s).min(height),
+            right: (width + strip_width) / 2,
+            bottom: (logo.bottom + 36 * s).min(height),
         };
         Self {
-            columns: (strip.width() / (44 * s)).max(1) as usize,
-            rows: usize::from(strip.width() >= 40 * s && strip.height() >= 40 * s),
-            grid: strip,
+            columns: visible.max(1),
+            rows: usize::from(visible != 0 && strip.height() >= 28 * s),
+            grid: Rect {
+                right: (strip.right - 32 * s).max(strip.left),
+                ..strip
+            },
             logo,
             add: Rect {
-                left: (width - 52 * s).max(0),
+                left: (strip.right - 28 * s).max(strip.left),
                 top: strip.top,
-                right: (width - 12 * s).max(0),
+                right: strip.right,
                 bottom: strip.bottom,
+            },
+            date: Rect {
+                left: (12 * s).min(width / 2),
+                top: (strip.bottom + 8 * s).min(height),
+                right: (width - 12 * s).max(width / 2),
+                bottom: (strip.bottom + 28 * s).min(height),
             },
         }
     }
@@ -190,12 +205,12 @@ impl PanelLayout {
     }
 
     pub fn cell(&self, index: usize) -> Rect {
-        let w = self.grid.width() / self.columns as i32;
         let h = if self.rows == 0 {
             0
         } else {
             self.grid.height() / self.rows as i32
         };
+        let w = h * 8 / 7;
         let left = self.grid.left + (index % self.columns) as i32 * w;
         let top = self.grid.top + (index / self.columns) as i32 * h;
         Rect {
@@ -204,6 +219,33 @@ impl PanelLayout {
             right: left + w.min(h),
             bottom: top + h,
         }
+    }
+}
+
+/// Сначала подтверждаем сжатие на исходной позиции, затем переносим всё новое окно.
+pub fn launch_step(current: Rect, place: Rect) -> Option<Rect> {
+    let dimensions = |r: Rect| {
+        (
+            i64::from(r.right) - i64::from(r.left),
+            i64::from(r.bottom) - i64::from(r.top),
+        )
+    };
+    let (cw, ch) = dimensions(current);
+    let (pw, ph) = dimensions(place);
+    if [cw, ch, pw, ph]
+        .iter()
+        .any(|&v| v <= 0 || v > i64::from(i32::MAX))
+    {
+        return None;
+    }
+    if cw > pw || ch > ph {
+        Some(Rect {
+            right: current.left.checked_add(cw.min(pw) as i32)?,
+            bottom: current.top.checked_add(ch.min(ph) as i32)?,
+            ..current
+        })
+    } else {
+        Some(place)
     }
 }
 
@@ -291,15 +333,83 @@ mod tests {
     #[test]
     fn icon_strip_stays_below_logo_and_before_add() {
         for (w, h) in [(180, 220), (400, 800), (1200, 250)] {
-            let layout = PanelLayout::new(w, h, 1);
+            let layout = PanelLayout::new(w, h, 1, 32);
             for i in 0..layout.capacity() {
                 let cell = layout.cell(i);
                 assert!(cell.left >= 0 && cell.right <= w);
-                assert!(cell.top > layout.logo.bottom);
+                assert_eq!(cell.top, layout.logo.bottom + 8);
                 assert!(cell.right <= layout.add.left);
                 assert_eq!(cell.width(), cell.height());
+                assert_eq!(cell.height(), 28);
+                assert!(cell.bottom < layout.date.top);
             }
         }
-        assert_eq!(PanelLayout::new(40, 40, 1).capacity(), 0);
+        assert_eq!(PanelLayout::new(40, 40, 1, 32).capacity(), 0);
+        let empty = PanelLayout::new(400, 800, 1, 0);
+        assert_eq!(empty.add.width(), 28);
+        assert_eq!(empty.capacity(), 0);
+        let one = PanelLayout::new(400, 800, 1, 1);
+        assert_eq!(one.capacity(), 1);
+        assert_eq!(one.add.right - one.grid.left, 60);
+        assert_eq!(one.date.top - one.add.bottom, 8);
+    }
+
+    #[test]
+    fn new_window_shrinks_before_moving_to_entire_place_on_another_monitor() {
+        let place = rect(-800, -500, -400, 100);
+        let large = rect(2000, 1000, 4000, 2200);
+        let first = launch_step(large, place).unwrap();
+        assert_eq!(first, rect(2000, 1000, 2400, 1600));
+        assert_eq!(launch_step(first, place), Some(place));
+        assert_eq!(launch_step(place, place), Some(place));
+        for place in [
+            rect(-1200, 0, -900, 600),
+            rect(3000, 0, 3300, 600),
+            rect(0, -1200, 600, -900),
+            rect(0, 2000, 600, 2300),
+        ] {
+            let first = launch_step(large, place).unwrap();
+            assert_eq!(first.left, large.left);
+            assert_eq!(first.top, large.top);
+            assert_eq!(launch_step(first, place), Some(place));
+        }
+        assert_eq!(
+            launch_step(rect(0, 0, 100, 100), rect(300, 400, 900, 1200)),
+            Some(rect(300, 400, 900, 1200))
+        );
+        assert_eq!(launch_step(rect(0, 0, 0, 100), place), None);
+        assert_eq!(launch_step(large, rect(0, 0, 0, 100)), None);
+    }
+
+    #[test]
+    fn compact_content_block_scales_and_strip_is_only_as_wide_as_its_items() {
+        for s in [1, 2, 3] {
+            for items in [0, 1, 7, 32] {
+                for (w, h) in [(180, 220), (300, 800), (1200, 240)] {
+                    let layout = PanelLayout::new(w * s, h * s, s, items);
+                    assert_eq!(layout.add.top - layout.logo.bottom, 8 * s);
+                    assert_eq!(layout.date.top - layout.add.bottom, 8 * s);
+                    let count = layout.capacity();
+                    let strip_left = if count == 0 {
+                        layout.add.left
+                    } else {
+                        layout.grid.left
+                    };
+                    assert_eq!(
+                        layout.add.right - strip_left,
+                        count as i32 * 32 * s + 28 * s
+                    );
+                    for r in [layout.logo, layout.add, layout.date] {
+                        assert!(r.left >= 0 && r.right <= w * s);
+                        assert!(r.top >= 0 && r.bottom <= h * s);
+                    }
+                    for i in 0..count {
+                        let cell = layout.cell(i);
+                        assert_eq!((cell.width(), cell.height()), (28 * s, 28 * s));
+                        assert!(cell.right <= layout.add.left - 4 * s);
+                    }
+                }
+            }
+        }
     }
 }

@@ -27,6 +27,7 @@ struct PendingLaunch {
     launch: magic_apps::Launch,
     before: Vec<WindowId>,
     started: Instant,
+    restore_requested: Option<WindowId>,
 }
 
 struct Placement {
@@ -413,7 +414,7 @@ impl State {
                 !current
                     .windows
                     .iter()
-                    .any(|w| w.id == id && w.monitor == r.monitor)
+                    .any(|w| w.id == id && (w.monitor == r.monitor || r.submitted.is_some()))
                     || self.floating.contains(&id)
             }) {
                 r.guest = None;
@@ -423,17 +424,19 @@ impl State {
             }
             // Во время ожидания запуска новый PID ещё не является изменением базовой группы.
             let baseline: BTreeSet<_> = r.order.iter().copied().collect();
-            let extras: Vec<_> = current
-                .windows
-                .iter()
-                .filter(|w| {
-                    w.monitor == r.monitor
-                        && !baseline.contains(&w.id)
-                        && !self.floating.contains(&w.id)
-                })
-                .map(|w| (w.id, w.id.pid))
-                .collect();
-            if let Some(pending) = &r.pending {
+            if let Some(pending) = &mut r.pending {
+                let extras: Vec<_> = magic_apps::existing_windows()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|id| id.pid == pending.launch.pid && !pending.before.contains(id))
+                    .filter(|id| {
+                        observable(id.handle())
+                            && tile_style(id.handle())
+                            && desktops.contains(id.handle()) == Some(true)
+                            && desktops.desktop(id.handle()) == Some(r.desktop)
+                    })
+                    .map(|id| (id, id.pid))
+                    .collect();
                 if ids.is_superset(&baseline) {
                     if let Some(id) =
                         geometry::launched_window(pending.launch.pid, &pending.before, &extras)
@@ -443,24 +446,34 @@ impl State {
                             && desktops.desktop(id.handle()) == Some(r.desktop)
                             && access::can_manage(id)
                         {
-                            let mut frame = access::FrameAccess::new();
-                            let Some((_, target)) =
-                                position_resize_with_access(id, r.place, r.area, &mut frame)
-                            else {
+                            if unsafe { IsZoomed(id.handle()) } != 0 {
+                                if pending.restore_requested.is_none() {
+                                    pending.restore_requested = Some(id);
+                                    unsafe {
+                                        ShowWindowAsync(id.handle(), 9);
+                                    }
+                                    eprintln!("Organazio: MagicPlace restoring new window before placement");
+                                }
+                            } else {
+                                let mut frame = access::FrameAccess::new();
+                                let Some((_, target)) =
+                                    position_launched(id, r.place, r.area, &mut frame)
+                                else {
+                                    r.pending = None;
+                                    r.panel.status("Windows отклонила размещение окна.");
+                                    continue;
+                                };
+                                r.guest = Some(id);
+                                r.submitted = Some(Placement {
+                                    at: Instant::now(),
+                                    target,
+                                    final_step: target == r.place,
+                                });
                                 r.pending = None;
-                                r.panel.status("Windows отклонила размещение окна.");
-                                continue;
-                            };
-                            r.guest = Some(id);
-                            r.submitted = Some(Placement {
-                                at: Instant::now(),
-                                target,
-                                final_step: target == r.place,
-                            });
-                            r.pending = None;
-                            r.panel.status("Ожидаем размер окна…");
-                            self.dirty = true;
-                            self.pending = None;
+                                r.panel.status("Ожидаем размер окна…");
+                                self.dirty = true;
+                                self.pending = None;
+                            }
                         }
                     }
                 }
@@ -490,6 +503,10 @@ impl State {
             if let Some(guest) = r.guest {
                 if visible_bounds(guest).is_some_and(|actual| bounds_match(actual, r.place)) {
                     if r.submitted.is_some() {
+                        eprintln!(
+                            "Organazio: MagicPlace placement verified guest={guest:?} place={:?}",
+                            r.place
+                        );
                         r.panel.status("");
                     }
                     r.submitted = None;
@@ -507,7 +524,7 @@ impl State {
                         r.panel.show(false);
                         continue;
                     }
-                    match position_resize_with_access(guest, r.place, r.area, &mut frame) {
+                    match position_launched(guest, r.place, r.area, &mut frame) {
                         Some((_, target)) if target == r.place => {
                             r.submitted = Some(Placement {
                                 at: Instant::now(),
@@ -527,13 +544,14 @@ impl State {
                 {
                     // Ни циклов отвергнутого размера, ни удержания вручную перемещённого гостя.
                     released.push(owner);
-                    eprintln!("Organazio: MagicPlace guest rejected bounds; releasing reservation");
+                    eprintln!("Organazio: MagicPlace guest rejected bounds; actual={:?} place={:?}; releasing reservation", visible_bounds(guest), r.place);
                     continue;
                 }
                 r.panel.show(false);
             } else {
                 r.panel.show(r.pending.is_none());
             }
+            r.panel.tick();
         }
         if !released.is_empty() {
             for id in released {
@@ -663,12 +681,20 @@ impl State {
         {
             return true;
         }
+        let before = match magic_apps::existing_windows() {
+            Ok(before) => before,
+            Err(error) => {
+                r.panel.status(&error);
+                return true;
+            }
+        };
         match magic_apps::launch(&app, r.panel.hwnd) {
             Ok(launch) if launch.pid != 0 => {
                 r.pending = Some(PendingLaunch {
                     launch,
-                    before: current.windows.iter().map(|w| w.id).collect(),
+                    before,
                     started: Instant::now(),
+                    restore_requested: None,
                 });
                 r.panel.status("Запуск приложения…");
             }
@@ -681,6 +707,26 @@ impl State {
     }
 }
 
+fn position_launched(
+    id: WindowId,
+    place: Rect,
+    area: Rect,
+    frame: &mut access::FrameAccess,
+) -> Option<(bool, Rect)> {
+    if crate::model::resize_bounds::contain_translation(area, place)
+        != crate::model::resize_bounds::Containment::Inside
+    {
+        return None;
+    }
+    let target = geometry::launch_step(visible_bounds(id)?, place)?;
+    let sent = position_with_access(id, target, frame)?;
+    eprintln!(
+        "Organazio: MagicPlace placement final={} target={target:?} place={place:?}",
+        target == place
+    );
+    Some((sent, target))
+}
+
 #[repr(C)]
 struct PaintStruct {
     dc: Handle,
@@ -689,6 +735,53 @@ struct PaintStruct {
     restore: i32,
     incremental: i32,
     reserved: [u8; 32],
+}
+#[repr(C)]
+#[derive(Default)]
+struct LocalTime {
+    year: u16,
+    month: u16,
+    weekday: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    millis: u16,
+}
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetLocalTime(time: *mut LocalTime);
+}
+
+fn date_label(time: &LocalTime, language: Language) -> String {
+    let days = if language == Language::Russian {
+        [
+            "воскресенье",
+            "понедельник",
+            "вторник",
+            "среда",
+            "четверг",
+            "пятница",
+            "суббота",
+        ]
+    } else {
+        [
+            "Sunday",
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+        ]
+    };
+    format!(
+        "{} · {:02}.{:02}.{}",
+        days[usize::from(time.weekday).min(6)],
+        time.day,
+        time.month,
+        time.year
+    )
 }
 #[link(name = "user32")]
 extern "system" {
@@ -707,6 +800,7 @@ struct PanelData {
     icons: Vec<magic_apps::Icon>,
     personal_page: usize,
     status: String,
+    date: String,
     tiles: Vec<Tile>,
     colors: Palette,
     font: Handle,
@@ -718,6 +812,7 @@ struct MagicPanel {
     hwnd: Hwnd,
     visible: Cell<bool>,
     data: Box<RefCell<PanelData>>,
+    next_date_check: Instant,
 }
 
 impl MagicPanel {
@@ -734,12 +829,14 @@ impl MagicPanel {
                 icons: personal.iter().map(magic_apps::Icon::load).collect(),
                 personal_page: 0,
                 status: String::new(),
+                date: String::new(),
                 tiles: Vec::new(),
                 colors: system_appearance().1,
                 font,
                 focused: 0,
                 pressed: None,
             })),
+            next_date_check: Instant::now(),
         };
         if font.is_null() {
             return Err(last_error("MagicPlace fonts"));
@@ -781,6 +878,7 @@ impl MagicPanel {
             }
         }
         result.data.borrow_mut().dpi = unsafe { GetDpiForWindow(result.hwnd) }.max(96);
+        result.tick();
         result.rebuild();
         result.show(true);
         Ok(result)
@@ -825,6 +923,36 @@ impl MagicPanel {
             InvalidateRect(self.hwnd, null(), 0);
         }
     }
+
+    fn tick(&mut self) {
+        let now = Instant::now();
+        if now < self.next_date_check && !self.data.borrow().date.is_empty() {
+            return;
+        }
+        self.next_date_check = now + std::time::Duration::from_secs(30);
+        let mut time = LocalTime::default();
+        unsafe {
+            GetLocalTime(&mut time);
+        }
+        let date = date_label(
+            &time,
+            Language::from_langid(unsafe { GetUserDefaultUILanguage() }),
+        );
+        let changed = {
+            let mut d = self.data.borrow_mut();
+            if d.date == date {
+                false
+            } else {
+                d.date = date;
+                true
+            }
+        };
+        if changed {
+            unsafe {
+                InvalidateRect(self.hwnd, null(), 0);
+            }
+        }
+    }
 }
 
 impl Drop for MagicPanel {
@@ -842,6 +970,23 @@ impl Drop for MagicPanel {
 }
 
 impl PanelData {
+    fn layout(&self, rect: Rect) -> (geometry::PanelLayout, usize, usize) {
+        let capacity =
+            geometry::PanelLayout::new(rect.width(), rect.height(), 1, self.personal.len())
+                .capacity()
+                .max(1);
+        let page = self
+            .personal_page
+            .min(self.personal.len().div_ceil(capacity).max(1) - 1);
+        let offset = page * capacity;
+        let visible = self.personal.len().saturating_sub(offset).min(capacity);
+        (
+            geometry::PanelLayout::new(rect.width(), rect.height(), 1, visible),
+            page,
+            offset,
+        )
+    }
+
     fn hit(&self, l: isize) -> Option<usize> {
         let x = (l as i16 as i32) * 96 / self.dpi as i32;
         let y = ((l >> 16) as i16 as i32) * 96 / self.dpi as i32;
@@ -852,24 +997,22 @@ impl PanelData {
 
     fn rebuild(&mut self, rect: Rect) {
         self.tiles.clear();
-        let layout = geometry::PanelLayout::new(rect.width(), rect.height(), 1);
-        let capacity = layout.capacity().max(1);
+        let (layout, page, offset) = self.layout(rect);
+        self.personal_page = page;
         self.tiles.push(Tile {
             id: RESTORE,
             rect: layout.logo,
         });
-        let pages = self.personal.len().div_ceil(capacity).max(1);
-        self.personal_page = self.personal_page.min(pages - 1);
         for (index, _) in self
             .personal
             .iter()
             .enumerate()
-            .skip(self.personal_page * capacity)
+            .skip(offset)
             .take(layout.capacity())
         {
             self.tiles.push(Tile {
                 id: PERSONAL + index,
-                rect: layout.cell(index % capacity),
+                rect: layout.cell(index - offset),
             });
         }
         self.tiles.push(Tile {
@@ -892,7 +1035,7 @@ impl PanelData {
             let rect = logical(rect, self.dpi);
             SetDCBrushColor(dc, self.colors.transparency_key());
             FillRect(dc, &rect, GetStockObject(18));
-            let layout = geometry::PanelLayout::new(rect.width(), rect.height(), 1);
+            let (layout, _, _) = self.layout(rect);
             paint_wordmark(dc, layout.logo, 96, self.colors.text);
             for (index, tile) in self.tiles.iter().enumerate() {
                 if tile.id == RESTORE {
@@ -901,10 +1044,10 @@ impl PanelData {
                 SetDCBrushColor(dc, self.colors.header);
                 FillRect(dc, &tile.rect, GetStockObject(18));
                 let mut icon = tile.rect;
-                icon.left += 4;
-                icon.right -= 4;
-                icon.top += 4;
-                icon.bottom -= 4;
+                icon.left += 2;
+                icon.right -= 2;
+                icon.top += 2;
+                icon.bottom -= 2;
                 let drawn = tile
                     .id
                     .checked_sub(PERSONAL)
@@ -924,15 +1067,23 @@ impl PanelData {
                     rounded_frame(dc, tile.rect, self.colors.outline(), 4);
                 }
             }
+            paint_text(
+                dc,
+                &self.date,
+                layout.date,
+                self.font,
+                self.colors.secondary(),
+                0x1 | 0x4,
+            );
             if !self.status.is_empty() {
                 paint_text(
                     dc,
                     &self.status,
                     Rect {
                         left: 12,
-                        top: layout.grid.top - 32,
+                        top: layout.date.bottom + 8,
                         right: rect.right - 12,
-                        bottom: layout.grid.top - 4,
+                        bottom: (layout.date.bottom + 40).min(rect.bottom),
                     },
                     self.font,
                     self.colors.secondary(),
@@ -975,6 +1126,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, message: u32, w: usize, l: isize
             0x001a | 0x0015 | 0x031a => {
                 let key = if let Ok(mut d) = (*pointer).try_borrow_mut() {
                     d.colors = system_appearance().1;
+                    d.date.clear();
                     Some(d.colors.transparency_key())
                 } else {
                     None
@@ -1102,6 +1254,18 @@ extern "system" {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn date_keeps_day_and_calendar_date_without_clock() {
+        let time = LocalTime {
+            year: 2026,
+            month: 12,
+            day: 8,
+            weekday: 2,
+            ..LocalTime::default()
+        };
+        assert_eq!(date_label(&time, Language::Russian), "вторник · 08.12.2026");
+        assert_eq!(date_label(&time, Language::English), "Tuesday · 08.12.2026");
+    }
 
     fn data() -> PanelData {
         PanelData {
@@ -1110,6 +1274,7 @@ mod tests {
             icons: Vec::new(),
             personal_page: 0,
             status: String::new(),
+            date: "вторник · 08.12.2026".into(),
             tiles: Vec::new(),
             colors: Palette::default(),
             font: null_mut(),
@@ -1150,6 +1315,7 @@ mod tests {
                 hwnd: null_mut(),
                 visible: Cell::new(false),
                 data: Box::new(RefCell::new(data())),
+                next_date_check: Instant::now(),
             },
         }
     }
@@ -1180,6 +1346,7 @@ mod tests {
             launch: magic_apps::Launch::for_test(3),
             before: vec![old],
             started: Instant::now(),
+            restore_requested: None,
         });
         places.places.insert(r.owner, r);
         assert!(places.excludes(new));
@@ -1251,7 +1418,6 @@ mod tests {
         extern "system" {
             fn CreateCompatibleDC(dc: Handle) -> Handle;
             fn CreateCompatibleBitmap(dc: Handle, w: i32, h: i32) -> Handle;
-            fn DeleteDC(dc: Handle) -> i32;
             fn GetPixel(dc: Handle, x: i32, y: i32) -> u32;
         }
         let foreground = unsafe { GetForegroundWindow() };
@@ -1282,6 +1448,7 @@ mod tests {
             let bitmap = CreateCompatibleBitmap(compatible, 600, 900);
             assert!(!dc.is_null() && !bitmap.is_null());
             let old = SelectObject(dc, bitmap);
+            let capture = super::super::tests::Capture::owned(dc, bitmap, old, 600, 900);
             for (dpi, w, h) in [(96, 400, 600), (144, 600, 900)] {
                 let mut d = panel.data.borrow_mut();
                 d.dpi = dpi;
@@ -1298,10 +1465,9 @@ mod tests {
                 let x = (cell.left + 2) * dpi as i32 / 96;
                 let y = (cell.top + 2) * dpi as i32 / 96;
                 assert_ne!(GetPixel(dc, x, y), d.colors.transparency_key());
+                capture.export(&format!("magic-place-{dpi}.bmp"));
             }
-            SelectObject(dc, old);
-            DeleteObject(bitmap);
-            DeleteDC(dc);
+            drop(capture);
             ReleaseDC(panel.hwnd, compatible);
         }
         panel.status("Проверка");
@@ -1325,6 +1491,13 @@ mod tests {
         )
         .unwrap();
         panel.show(false);
+        assert!(
+            magic_apps::existing_windows()
+                .unwrap()
+                .iter()
+                .any(|id| id.hwnd == panel.hwnd as isize),
+            "hidden windows must be recorded before launch, not mistaken for new ones"
+        );
         assert_eq!(unsafe { SendMessageW(panel.hwnd, 0x0021, 0, 0) }, 3);
         for dpi in [96, 144, 192] {
             {
@@ -1364,6 +1537,66 @@ mod tests {
                 }
             }
         }
+        assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+    }
+
+    #[test]
+    #[ignore = "only own hidden off-screen window; synthetic source and target areas, no user apps"]
+    fn native_launched_window_fills_entire_magic_place_after_confirmed_shrink() {
+        let foreground = unsafe { GetForegroundWindow() };
+        let panel = MagicPanel::new(
+            Rect {
+                left: -25000,
+                top: -25000,
+                right: -23000,
+                bottom: -23800,
+            },
+            &[],
+        )
+        .unwrap();
+        panel.show(false);
+        let id = WindowId {
+            hwnd: panel.hwnd as isize,
+            pid: unsafe { GetCurrentProcessId() },
+        };
+        let area = Rect {
+            left: -30000,
+            top: -30000,
+            right: -28800,
+            bottom: -29200,
+        };
+        let place = Rect {
+            left: -29800,
+            top: -29900,
+            right: -29400,
+            bottom: -29300,
+        };
+        let before = visible_bounds(id).unwrap();
+        let mut frame = access::FrameAccess::new();
+        let (_, first) = position_launched(id, place, area, &mut frame).unwrap();
+        assert_eq!((first.left, first.top), (before.left, before.top));
+        assert_eq!(
+            (first.width(), first.height()),
+            (place.width(), place.height())
+        );
+        assert!(bounds_match(visible_bounds(id).unwrap(), first));
+        let (_, final_target) = position_launched(id, place, area, &mut frame).unwrap();
+        assert_eq!(final_target, place);
+        assert!(bounds_match(visible_bounds(id).unwrap(), place));
+        assert_eq!(
+            position_launched(id, place, area, &mut frame),
+            Some((false, place))
+        );
+        assert!(position_launched(
+            WindowId {
+                pid: id.pid + 1,
+                ..id
+            },
+            place,
+            area,
+            &mut access::FrameAccess::new()
+        )
+        .is_none());
         assert_eq!(unsafe { GetForegroundWindow() }, foreground);
     }
 }

@@ -1171,21 +1171,34 @@ impl Drop for DpiGuard {
     }
 }
 
-struct Capture {
+pub(super) struct Capture {
     dc: Handle,
     bitmap: Handle,
     old: Handle,
+    width: i32,
+    height: i32,
 }
 impl Capture {
-    fn export(&self, name: &str) {
+    pub(super) fn owned(dc: Handle, bitmap: Handle, old: Handle, width: i32, height: i32) -> Self {
+        Self {
+            dc,
+            bitmap,
+            old,
+            width,
+            height,
+        }
+    }
+
+    pub(super) fn export(&self, name: &str) {
         let Some(directory) = std::env::var_os("ORGANAZIO_TEST_ARTIFACTS") else {
             return;
         };
-        let mut pixels = vec![0u8; (CAPTURE_WIDTH * CAPTURE_HEIGHT * 3) as usize];
+        let stride = (self.width as usize * 3).div_ceil(4) * 4;
+        let mut pixels = vec![0u8; stride * self.height as usize];
         let mut info = [0u32; 10];
         info[0] = 40;
-        info[1] = CAPTURE_WIDTH as u32;
-        info[2] = CAPTURE_HEIGHT as u32;
+        info[1] = self.width as u32;
+        info[2] = self.height as u32;
         info[3] = 1 | (24 << 16);
         info[5] = pixels.len() as u32;
         // SAFETY: deselect the owned bitmap before reading its 24-bit DIB.
@@ -1195,13 +1208,13 @@ impl Capture {
                 self.dc,
                 self.bitmap,
                 0,
-                CAPTURE_HEIGHT as u32,
+                self.height as u32,
                 pixels.as_mut_ptr().cast(),
                 info.as_mut_ptr().cast(),
                 0,
             );
             SelectObject(self.dc, self.bitmap);
-            assert_eq!(lines, CAPTURE_HEIGHT);
+            assert_eq!(lines, self.height);
         }
         let mut bmp = b"BM".to_vec();
         for value in [54 + pixels.len() as u32, 0, 54] {
@@ -1378,11 +1391,13 @@ fn native_panel_palettes() {
         let bitmap = CreateCompatibleBitmap(screen, CAPTURE_WIDTH, CAPTURE_HEIGHT);
         ReleaseDC(null_mut(), screen);
         assert!(!dc.is_null() && !bitmap.is_null());
-        let capture = Capture {
+        let capture = Capture::owned(
             dc,
             bitmap,
-            old: SelectObject(dc, bitmap),
-        };
+            SelectObject(dc, bitmap),
+            CAPTURE_WIDTH,
+            CAPTURE_HEIGHT,
+        );
         assert_eq!(
             window_style(panel.children[2], -16) & 0x1f,
             0x0d,
@@ -1529,6 +1544,11 @@ fn native_panel_palettes() {
             ClientToScreen(panel.hwnd, &mut origin);
             GetWindowRect(panel.buttons[MENU_ACTIONS.len() + 1], &mut exit);
             GetWindowRect(panel.children[0], &mut heading);
+            assert_eq!(
+                (heading.width(), heading.height()),
+                (360 * dpi / 96, 72 * dpi / 96),
+                "main menu and keys page keep the same physical wordmark size at the same DPI"
+            );
             assert!(
                 exit.top >= heading.bottom,
                 "Esc footer is below the content"
