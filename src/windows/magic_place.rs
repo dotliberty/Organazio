@@ -552,6 +552,7 @@ impl State {
                 r.panel.show(r.pending.is_none());
             }
             r.panel.tick();
+            r.panel.refresh_shadow();
         }
         if !released.is_empty() {
             for id in released {
@@ -806,6 +807,8 @@ struct PanelData {
     font: Handle,
     focused: usize,
     pressed: Option<usize>,
+    shadow: RefCell<shadow::NativeShadow>,
+    shadow_enabled: bool,
 }
 
 struct MagicPanel {
@@ -820,6 +823,7 @@ impl MagicPanel {
         let class = wide(CLASS);
         let instance = register_ui_class(&class, procedure)?;
         let font = ui_font("Segoe UI", 13, 500, 96);
+        let (appearance, colors) = system_appearance();
         let mut result = Self {
             hwnd: null_mut(),
             visible: Cell::new(false),
@@ -831,10 +835,12 @@ impl MagicPanel {
                 status: String::new(),
                 date: String::new(),
                 tiles: Vec::new(),
-                colors: system_appearance().1,
+                colors,
                 font,
                 focused: 0,
                 pressed: None,
+                shadow: RefCell::new(shadow::NativeShadow::default()),
+                shadow_enabled: appearance != Theme::System,
             })),
             next_date_check: Instant::now(),
         };
@@ -892,6 +898,12 @@ impl MagicPanel {
         unsafe {
             ShowWindow(self.hwnd, if visible { 4 } else { 0 });
         }
+        let d = self.data.borrow();
+        if visible {
+            d.shadow.borrow().follow(self.hwnd);
+        } else {
+            d.shadow.borrow().hide();
+        }
     }
 
     fn rebuild(&mut self) {
@@ -918,7 +930,13 @@ impl MagicPanel {
     }
 
     fn status(&mut self, text: &str) {
-        self.data.borrow_mut().status = text.to_owned();
+        {
+            let mut d = self.data.borrow_mut();
+            if d.status != text {
+                d.status = text.to_owned();
+                d.shadow.get_mut().invalidate();
+            }
+        }
         unsafe {
             InvalidateRect(self.hwnd, null(), 0);
         }
@@ -944,6 +962,7 @@ impl MagicPanel {
                 false
             } else {
                 d.date = date;
+                d.shadow.get_mut().invalidate();
                 true
             }
         };
@@ -953,10 +972,20 @@ impl MagicPanel {
             }
         }
     }
+
+    fn refresh_shadow(&self) {
+        let d = self.data.borrow();
+        d.shadow.borrow_mut().refresh(self.hwnd, d.shadow_enabled);
+    }
 }
 
 impl Drop for MagicPanel {
     fn drop(&mut self) {
+        let old_shadow = {
+            let mut d = self.data.borrow_mut();
+            std::mem::take(d.shadow.get_mut())
+        };
+        drop(old_shadow);
         unsafe {
             if !self.hwnd.is_null() {
                 DestroyWindow(self.hwnd);
@@ -996,6 +1025,7 @@ impl PanelData {
     }
 
     fn rebuild(&mut self, rect: Rect) {
+        self.shadow.get_mut().invalidate();
         self.tiles.clear();
         let (layout, page, offset) = self.layout(rect);
         self.personal_page = page;
@@ -1104,6 +1134,28 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, message: u32, w: usize, l: isize
             return DefWindowProcW(hwnd, message, w, l);
         }
         match message {
+            0x0047 | 0x0018 => {
+                if let Ok(d) = (*pointer).try_borrow() {
+                    if let Ok(shadow) = d.shadow.try_borrow() {
+                        if message == 0x0018 && w == 0 {
+                            shadow.hide();
+                        } else {
+                            shadow.follow(hwnd);
+                        }
+                    }
+                }
+                DefWindowProcW(hwnd, message, w, l)
+            }
+            0x0317 | 0x0318 => {
+                if w != 0 {
+                    let mut rect = Rect::default();
+                    GetClientRect(hwnd, &mut rect);
+                    if let Ok(data) = (*pointer).try_borrow() {
+                        data.paint(w as Handle, rect);
+                    }
+                }
+                0
+            }
             0x0021 => 3, // MA_NOACTIVATE: клик не меняет foreground и не теряется.
             0x000f => {
                 let mut paint: PaintStruct = std::mem::zeroed();
@@ -1125,7 +1177,10 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, message: u32, w: usize, l: isize
             }
             0x001a | 0x0015 | 0x031a => {
                 let key = if let Ok(mut d) = (*pointer).try_borrow_mut() {
-                    d.colors = system_appearance().1;
+                    let (appearance, colors) = system_appearance();
+                    d.colors = colors;
+                    d.shadow_enabled = appearance != Theme::System;
+                    d.shadow.get_mut().invalidate();
                     d.date.clear();
                     Some(d.colors.transparency_key())
                 } else {
@@ -1142,6 +1197,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, message: u32, w: usize, l: isize
                     d.pressed = d.hit(l).map(|i| d.tiles[i].id);
                     if let Some(i) = d.hit(l) {
                         d.focused = i;
+                        d.shadow.get_mut().invalidate();
                     }
                     d.pressed.is_some()
                 } else {
@@ -1225,6 +1281,7 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, message: u32, w: usize, l: isize
                             PostMessageW(hwnd, WM_MAGIC, tile.id, if w == 0x2e { 1 } else { 0 });
                         }
                     }
+                    d.shadow.get_mut().invalidate();
                 }
                 InvalidateRect(hwnd, null(), 0);
                 0
@@ -1280,6 +1337,8 @@ mod tests {
             font: null_mut(),
             focused: 0,
             pressed: None,
+            shadow: RefCell::new(shadow::NativeShadow::default()),
+            shadow_enabled: true,
         }
     }
 
@@ -1597,6 +1656,38 @@ mod tests {
             &mut access::FrameAccess::new()
         )
         .is_none());
+        assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+    }
+
+    #[test]
+    #[ignore = "only own off-screen UI and alpha shadow; no desktop capture, user input or activation"]
+    fn native_magic_shadow_uses_printed_shape_and_never_intercepts_clicks() {
+        let foreground = unsafe { GetForegroundWindow() };
+        let panel = MagicPanel::new(
+            Rect {
+                left: -25000,
+                top: -25000,
+                right: -24600,
+                bottom: -24400,
+            },
+            &[],
+        )
+        .unwrap();
+        panel.data.borrow_mut().shadow_enabled = true;
+        panel.refresh_shadow();
+        let hwnd = {
+            let d = panel.data.borrow();
+            let hwnd = d.shadow.borrow_mut().finish_pending_for_test(panel.hwnd);
+            hwnd
+        };
+        assert_ne!(unsafe { IsWindowVisible(hwnd) }, 0);
+        assert_ne!(unsafe { window_style(hwnd, -20) } & 0x20, 0);
+        assert_eq!(unsafe { SendMessageW(hwnd, 0x0084, 0, 0) }, -1);
+        assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+        panel.show(false);
+        assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
+        drop(panel);
+        assert_eq!(unsafe { IsWindow(hwnd) }, 0);
         assert_eq!(unsafe { GetForegroundWindow() }, foreground);
     }
 }

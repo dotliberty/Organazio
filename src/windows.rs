@@ -1937,7 +1937,7 @@ unsafe fn paint_wordmark(dc: Handle, rect: Rect, dpi: u32, color: u32) {
     // SAFETY: заимствованный DC, тот же bitmap-wordmark для всех собственных панелей.
     unsafe {
         let sign = paint_bitmap_word(dc, rect, dpi, color, &WORDMARK, 4, 8);
-        paint_pi_sign(dc, sign);
+        paint_pi_sign(dc, crate::model::brand::pi_overlay(sign));
     }
 }
 
@@ -1952,16 +1952,10 @@ unsafe fn paint_bitmap_word(
 ) -> Rect {
     // SAFETY: bitmap-массивы содержат 4/5-колоночные glyph, DC заимствован.
     unsafe {
-        let dpi = dpi as i32;
         let advance = glyph_width + 1;
         let columns = (glyphs.len() as i32 * advance - 1 + trailing_columns).max(1);
-        let stroke = (dpi / 96).max(1);
-        let cx = (7 * dpi / 96)
-            .min((rect.width() - 2 * stroke) / columns)
-            .max(1);
-        let cy = (6 * dpi / 96).min((rect.height() - 2 * stroke) / 7).max(1);
-        let left = rect.left + (rect.width() - columns * cx) / 2;
-        let top = rect.top + (rect.height() - 7 * cy) / 2;
+        let crate::model::brand::BitmapMetrics { left, top, cx, cy } =
+            crate::model::brand::bitmap_metrics(rect, dpi, columns);
         SetDCBrushColor(dc, color);
         for (index, glyph) in glyphs.iter().enumerate() {
             for (row, bits) in glyph.iter().enumerate() {

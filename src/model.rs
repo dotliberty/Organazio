@@ -1,5 +1,6 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
+pub mod brand;
 pub mod magic_place;
 pub mod pacing;
 pub mod resize_bounds;

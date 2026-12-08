@@ -1465,6 +1465,31 @@ fn native_panel_palettes() {
             );
             capture.export(&format!("keys-title-{language:?}.bmp"));
         }
+        for dpi in [96, 144, 192] {
+            let rect = Rect {
+                left: 0,
+                top: 0,
+                right: 360 * dpi / 96,
+                bottom: 72 * dpi / 96,
+            };
+            SetDCBrushColor(dc, crate::theme::rgb(1, 2, 3));
+            FillRect(dc, &rect, GetStockObject(18));
+            let reserved = paint_bitmap_word(dc, rect, dpi as u32, 0xdddddd, &WORDMARK, 4, 8);
+            let badge = crate::model::brand::pi_overlay(reserved);
+            let original: Vec<_> = (0..rect.bottom)
+                .flat_map(|y| (0..rect.right).map(move |x| GetPixel(dc, x, y)))
+                .collect();
+            paint_wordmark(dc, rect, dpi as u32, 0xdddddd);
+            for y in 0..rect.bottom {
+                for x in 0..rect.right {
+                    if x < badge.left || x >= badge.right || y < badge.top || y >= badge.bottom {
+                        assert_eq!(GetPixel(dc,x,y), original[(y * rect.right + x) as usize],
+                            "PI overlay must not shift, resize or repaint the letters outside its own bounds");
+                    }
+                }
+            }
+            capture.export(&format!("wordmark-overlay-{dpi}.bmp"));
+        }
         for mode in [Theme::Light, Theme::Dark] {
             let startup = StartupWindow::create(false).unwrap();
             let colors = Palette::for_theme(mode, Palette::default());

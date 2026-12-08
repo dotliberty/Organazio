@@ -132,6 +132,31 @@ unsafe extern "system" fn procedure(hwnd: Hwnd, message: u32, w: usize, l: isize
 }
 
 impl NativeShadow {
+    #[cfg(test)]
+    pub(super) fn finish_pending_for_test(&mut self, root: Hwnd) -> Hwnd {
+        let (geometry, raster) = self
+            .pending
+            .take()
+            .expect("ожидается расчёт маски")
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("маска рассчитана без polling");
+        assert!(self.geometry.as_ref() == Some(&geometry));
+        let pixels = raster.compose();
+        let covered = pixels.iter().filter(|&&p| p >> 24 != 0).count();
+        assert!(covered > 0, "тень не должна быть пустой");
+        assert!(
+            covered < pixels.len() / 2,
+            "тень следует содержимому, а не всему прямоугольнику MagicPlace"
+        );
+        assert_eq!(pixels[0] >> 24, 0);
+        self.raster = Some(raster);
+        self.paint_dirty = true;
+        self.last_refresh = None;
+        self.refresh(root, true);
+        assert!(self.uploaded && !self.hwnd.is_null());
+        self.hwnd
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.capture_dirty = true;
     }
