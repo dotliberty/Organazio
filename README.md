@@ -7,14 +7,14 @@
 
 Organazio tiles windows on every monitor of the current Windows virtual desktop. Neighbors adapt when you resize a window, individual windows can be moved to a floating layer, and the free part of a cell becomes the MagicPlace launcher. The program is written in Rust with Win32 and DWM and uses real virtual desktops through `IVirtualDesktopManager`, with no webview or custom compositor.
 
-**Source version: 1.3.14; published release: 1.3.5.**
+**Current release: 1.3.14.**
 
 ## Installation and launch
 
 Windows 11 x64 is required. Builds are available in [Releases](https://github.com/dotliberty/Organazio/releases).
 
 - **Installer** `Organazio-Setup-<version>.exe`: choose a folder and launch options, then click **Install**. The default is `%LOCALAPPDATA%\Programs\Organazio`, no administrator rights required. Any writable local folder works; protected system folders, network paths, and junction/symlink paths are not supported.
-- **Portable**: unpack the ZIP and run `organazio.exe`.
+- **Portable**: run `organazio-<version>-windows-x64.exe` directly, without installation.
 
 **The program starts moving eligible windows immediately — save your work first.** Do not run it alongside GlazeWM, Komorebi, or another tiling window manager. A second Organazio instance will not start. Administrator rights are not needed; windows with a higher integrity level are not managed. The EXE is not signed, so SmartScreen may warn you — if in doubt, review the sources or build the program yourself.
 
