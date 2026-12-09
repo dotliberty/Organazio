@@ -1,69 +1,69 @@
 <p align="center">
-  <img src="assets/organazio-pi.svg" width="240" alt="Organazio PI Edition — сине-белый рукописный знак π">
+  <img src="assets/organazio-pi.svg" width="240" alt="Organazio PI Edition — blue-and-white handwritten π mark">
 </p>
 
 <h1 align="center">Organazio · PI Edition</h1>
-<p align="center">Небольшой нативный плиточный менеджер окон для Windows.</p>
+<p align="center">A small native tiling window manager for Windows.</p>
 
-Organazio раскладывает окна в сетку на каждом мониторе текущего рабочего стола Windows. Соседи подстраиваются при изменении размера окна, отдельные окна можно вывести в плавающий слой, а освобождённая часть ячейки превращается в панель запуска MagicPlace. Программа написана на Rust с Win32 и DWM и работает с настоящими виртуальными рабочими столами через `IVirtualDesktopManager`, без webview и собственного композитора.
+Organazio tiles windows on every monitor of the current Windows virtual desktop. Neighbors adapt when you resize a window, individual windows can be moved to a floating layer, and the free part of a cell becomes the MagicPlace launcher. The program is written in Rust with Win32 and DWM and uses real virtual desktops through `IVirtualDesktopManager`, with no webview or custom compositor.
 
-**Версия исходников — 1.3.14; опубликованный релиз — 1.3.5.**
+**Source version: 1.3.14; published release: 1.3.5.**
 
-## Установка и запуск
+## Installation and launch
 
-Нужна Windows 11 x64. Готовые сборки — в [Releases](https://github.com/dotliberty/Organazio/releases).
+Windows 11 x64 is required. Builds are available in [Releases](https://github.com/dotliberty/Organazio/releases).
 
-- **Установщик** `Organazio-Setup-<версия>.exe`: выбери папку и параметры запуска, нажми **Установить**. По умолчанию — `%LOCALAPPDATA%\Programs\Organazio`, без прав администратора. Подходят локальные папки, доступные для записи; системные каталоги, сетевые пути и junction/symlink не поддерживаются.
-- **Portable**: распакуй ZIP и запусти `organazio.exe`.
+- **Installer** `Organazio-Setup-<version>.exe`: choose a folder and launch options, then click **Install**. The default is `%LOCALAPPDATA%\Programs\Organazio`, no administrator rights required. Any writable local folder works; protected system folders, network paths, and junction/symlink paths are not supported.
+- **Portable**: unpack the ZIP and run `organazio.exe`.
 
-**Программа сразу начинает перемещать подходящие окна — сначала сохрани работу.** Не запускай её одновременно с GlazeWM, Komorebi или другим плиточным менеджером. Второй экземпляр Organazio не стартует. Права администратора не требуются; окна с более высоким уровнем целостности не управляются. EXE не подписан, поэтому возможно предупреждение SmartScreen — при сомнениях проверь исходники или собери программу сам.
+**The program starts moving eligible windows immediately — save your work first.** Do not run it alongside GlazeWM, Komorebi, or another tiling window manager. A second Organazio instance will not start. Administrator rights are not needed; windows with a higher integrity level are not managed. The EXE is not signed, so SmartScreen may warn you — if in doubt, review the sources or build the program yourself.
 
-При запуске на экране появляется логотип. Он исчезает после секунды успешных проверок раскладки; если приложение отвергает размер или рабочий стол не определяется, логотип остаётся. Проблемное окно можно вывести из сетки или завершить программу.
+A logo appears on startup. It disappears after a second of successful layout checks; if an application rejects its size or the current desktop cannot be determined, the logo stays. You can move the problematic window out of the grid or exit the program.
 
-Кнопка **Обновления** проверяет последний публичный GitHub Release. Встроенное обновление выполняется только при наличии подписанного манифеста и не снимает предупреждение SmartScreen.
+The **Updates** button checks the latest public GitHub Release. Built-in updates require a signed manifest and do not remove the SmartScreen warning.
 
-## Управление
+## Controls
 
-| Сочетание | Действие |
+| Shortcut | Action |
 |---|---|
-| Alt+H | Показать / скрыть меню у курсора |
-| Alt+стрелки, Alt+J/K/L | Переключить фокус |
-| Alt+Shift+стрелки, Alt+Shift+H/J/K/L | Поменять окна местами |
-| Alt+Shift+Space | Плавающий / плиточный режим |
-| Alt+T | Вернуть плавающее окно в сетку |
-| Alt+F | Развернуть / восстановить окно Windows |
-| Alt+M | Свернуть текущее окно |
-| Alt+Shift+P | Пауза / продолжить |
-| Alt+Shift+Q | Обычный запрос закрытия окна |
-| Alt+Shift+E | Завершить Organazio |
-| Win+Ctrl+Left/Right | Переключить рабочий стол Windows |
-| Win+Tab | Представление задач Windows |
+| Alt+H | Show / hide the menu at the cursor |
+| Alt+Arrows, Alt+J/K/L | Move focus |
+| Alt+Shift+Arrows, Alt+Shift+H/J/K/L | Swap windows |
+| Alt+Shift+Space | Toggle floating / tiled mode |
+| Alt+T | Return a floating window to the grid |
+| Alt+F | Maximize / restore the Windows window |
+| Alt+M | Minimize the current window |
+| Alt+Shift+P | Pause / resume |
+| Alt+Shift+Q | Send a normal window close request |
+| Alt+Shift+E | Exit Organazio |
+| Win+Ctrl+Left/Right | Switch Windows desktop |
+| Win+Tab | Open Task View |
 
-Меню (**Alt+H**) содержит кнопки «Клавиши», «Пауза / Продолжить», «Обновления» и «Выход». **Esc** скрывает интерфейс, не завершая программу. Интерфейс следует светлой / тёмной теме Windows и языку системы (русский или английский).
+The menu (**Alt+H**) contains **Keys**, **Pause / Resume**, **Updates**, and **Exit**. **Esc** hides the interface without exiting the program. The interface follows the Windows light / dark theme and system language (English or Russian).
 
-## Раскладка окон
+## Window layout
 
-- Каждый монитор использует свою рабочую область; неполный последний ряд заполняет доступную ширину.
-- Порядок и пропорции окон хранятся отдельно для каждого рабочего стола и монитора.
-- Свёрнутые, развёрнутые, скрытые, служебные и нерастягиваемые окна не раскладываются автоматически.
-- Alt+T и изменение размера за границу позволяют менять пропорции; соседи подстраиваются после отпускания мыши.
-- Пауза оставляет окна на месте; выход сохраняет их последние размеры и позиции.
+- Each monitor uses its own work area; an incomplete last row fills the available width.
+- Window order and proportions are stored separately for each virtual desktop and monitor.
+- Minimized, maximized, hidden, tool, and non-resizable windows are not tiled automatically.
+- Alt+T and dragging a window border change proportions; neighbors adapt after you release the mouse.
+- Pause leaves windows in place; exit keeps their last sizes and positions.
 
-### Плавающие окна и MagicPlace
+### Floating windows and MagicPlace
 
-**Alt+Shift+Space** выводит окно из сетки и центрирует его; повторное нажатие или **Alt+T** возвращает в сетку.
+**Alt+Shift+Space** removes a window from the grid and centers it; press it again or use **Alt+T** to return the window to the grid.
 
-Если уменьшить плиточное окно за внешний край без соседа, в свободной части ячейки появляется **Magic Board**: логотип, полоса приложений и дата. Через **+** в полосу добавляются локальные ярлыки «Пуска»; клик по значку запускает приложение и назначает его новое окно в прямоугольник доски. На мониторе без видимых окон доска появляется автоматически. Список приложений хранится в `%LOCALAPPDATA%\Organazio\magic-place-apps.json`.
+If you shrink a tiled window past an outer edge with no neighbor, a **Magic Board** appears in the free part of its cell: a logo, an app strip, and the date. Use **+** to add local Start menu shortcuts; clicking an icon launches the app and assigns its new window to the board rectangle. On a monitor with no visible windows, the board appears automatically. The app list is stored in `%LOCALAPPDATA%\Organazio\magic-place-apps.json`.
 
-## Ограничения
+## Limitations
 
-Windows не даёт атомарной операции «проверить рабочий стол и переместить окно», поэтому при переключении столов, анимациях и закреплённых окнах возможны задержки. Нет гарантии совместимости с минимальными размерами всех приложений, повышенными правами, смешанным DPI и перезапуском Explorer. Раскладка не сохраняется между запусками; пользовательских исключений и переназначения клавиш нет. Принудительное завершение процесса не гарантирует восстановление исходных слоёв окон.
+Windows has no atomic "check desktop and move window" operation, so switching desktops, animations, and pinned windows can cause delays. Compatibility is not guaranteed with every application's minimum sizes, elevated windows, mixed DPI, or Explorer restarts. Layout is not saved between runs; there are no user exclusion lists or key rebinding. Force-terminating the process does not guarantee restoration of original window layers.
 
-Автозагрузку создаёт установщик по чекбоксу. Для portable-копии добавь ярлык на EXE в `shell:startup` вручную.
+The installer creates an autostart entry when the checkbox is selected. For a portable copy, add a shortcut to the EXE in `shell:startup` manually.
 
-## Сборка
+## Building
 
-Нужны Rust stable и Visual Studio Build Tools с Windows SDK:
+Rust stable and Visual Studio Build Tools with the Windows SDK are required:
 
 ```powershell
 cargo fmt --check
@@ -73,14 +73,14 @@ cargo build --release
 .\target\release\organazio.exe
 ```
 
-Для установщика нужен NSIS 3 (глобальная установка необязательна):
+The installer requires NSIS 3 (a global installation is optional):
 
 ```powershell
 .\installer\build.ps1 -Cargo (Get-Command cargo).Source -MakeNsis 'C:\Tools\nsis\makensis.exe'
 ```
 
-По умолчанию собирается debug-кандидат; для release-сборки добавь `-Profile release`. Сборка под GNU (`stable-x86_64-pc-windows-gnu`) тоже поддерживается: при отсутствии import library для DWM используется LLVM-линкер из toolchain.
+A debug candidate is built by default; add `-Profile release` for a release build. GNU (`stable-x86_64-pc-windows-gnu`) builds are supported too: when the DWM import library is missing, the LLVM linker from the toolchain is used.
 
-## Лицензия
+## License
 
-[MIT](LICENSE). Copyright © 2026 dotliberty. Проект независим от GlazeWM и не связан с ним.
+[MIT](LICENSE). Copyright © 2026 dotliberty. The project is independent of GlazeWM and is not affiliated with it.
