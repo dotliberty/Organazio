@@ -487,6 +487,16 @@ unsafe extern "system" fn enumerate(hwnd: Hwnd, data: isize) -> i32 {
             hwnd: hwnd as isize,
             pid,
         };
+        // Cloaked shell surfaces (for example empty ApplicationFrameWindow
+        // ghosts) may have no virtual-desktop GUID; skip them before asking.
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(hwnd, 14, (&mut cloaked as *mut u32).cast(), 4) < 0 {
+            context.failed = true;
+            return 0;
+        }
+        if cloaked != 0 {
+            return 1;
+        }
         let access = context.access.classify(id);
         if access != access::WindowAccess::HigherIntegrity
             && (!tile_style(hwnd) || IsZoomed(hwnd) != 0)
@@ -504,18 +514,9 @@ unsafe extern "system" fn enumerate(hwnd: Hwnd, data: isize) -> i32 {
         match context.desktops.desktop(hwnd) {
             Some(id) if id == context.desktop => {}
             Some(_) => return 1, // Includes pinned windows with a different original GUID.
-            None => {
-                context.failed = true;
-                return 0;
-            }
-        }
-        let mut cloaked: u32 = 0;
-        if DwmGetWindowAttribute(hwnd, 14, (&mut cloaked as *mut u32).cast(), 4) < 0 {
-            context.failed = true;
-            return 0;
-        }
-        if cloaked != 0 {
-            return 1;
+            // A window without its own desktop GUID is not ours to tile; one
+            // such window must not invalidate the whole snapshot.
+            None => return 1,
         }
         match access {
             access::WindowAccess::HigherIntegrity => {
